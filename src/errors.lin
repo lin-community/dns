@@ -1,0 +1,128 @@
+//! Structured DNS error types for codec and transport operations.
+
+/// Category of a DNS encoding, decoding, validation, or transport failure.
+pub enum DnsErrorKind {
+	InvalidPacket
+	PointerLoop
+	TxidMismatch
+	Truncated
+	LimitExceeded
+	Timeout
+	Network
+	Tls
+}
+
+def DnsErrorKind: Eq {
+	pub fun Eq(self, other: DnsErrorKind) -> Bool {
+		match self {
+			.InvalidPacket => match other {
+				.InvalidPacket => true
+				_ => false
+			}
+			.PointerLoop => match other {
+				.PointerLoop => true
+				_ => false
+			}
+			.TxidMismatch => match other {
+				.TxidMismatch => true
+				_ => false
+			}
+			.Truncated => match other {
+				.Truncated => true
+				_ => false
+			}
+			.LimitExceeded => match other {
+				.LimitExceeded => true
+				_ => false
+			}
+			.Timeout => match other {
+				.Timeout => true
+				_ => false
+			}
+			.Network => match other {
+				.Network => true
+				_ => false
+			}
+			.Tls => match other {
+				.Tls => true
+				_ => false
+			}
+		}
+	}
+}
+
+def DnsErrorKind: ToString {
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidPacket => "InvalidPacket"
+			.PointerLoop => "PointerLoop"
+			.TxidMismatch => "TxidMismatch"
+			.Truncated => "Truncated"
+			.LimitExceeded => "LimitExceeded"
+			.Timeout => "Timeout"
+			.Network => "Network"
+			.Tls => "Tls"
+		}
+	}
+}
+
+/// Structured error returned by DNS codec and client APIs.
+pub struct DnsError {
+	pub kind: DnsErrorKind
+	pub message: String
+}
+
+def DnsError {
+	/// Creates a `DnsError` with the given kind and message.
+	pub fun New(kind: DnsErrorKind, message: String) -> DnsError {
+		DnsError{ kind: kind; message: message }
+	}
+
+	/// Returns the error category.
+	pub fun Kind(self) -> DnsErrorKind {
+		self.kind
+	}
+
+	/// Returns the human-readable error message.
+	pub fun Message(self) -> String {
+		self.message
+	}
+}
+
+def DnsError: ToString {
+	pub fun ToString(self) -> String {
+		"dns[" + self.kind.ToString() + "]: " + self.message
+	}
+}
+
+fun ErrInvalidPacket(msg: String) -> DnsError {
+	DnsError.New(.InvalidPacket, msg)
+}
+
+fun ErrPointerLoop(msg: String) -> DnsError {
+	DnsError.New(.PointerLoop, msg)
+}
+
+fun ErrTxidMismatch(msg: String) -> DnsError {
+	DnsError.New(.TxidMismatch, msg)
+}
+
+fun ErrTruncated(msg: String) -> DnsError {
+	DnsError.New(.Truncated, msg)
+}
+
+fun ErrLimitExceeded(msg: String) -> DnsError {
+	DnsError.New(.LimitExceeded, msg)
+}
+
+fun ErrTimeout(msg: String) -> DnsError {
+	DnsError.New(.Timeout, msg)
+}
+
+fun ErrNetwork(msg: String) -> DnsError {
+	DnsError.New(.Network, msg)
+}
+
+fun ErrTls(msg: String) -> DnsError {
+	DnsError.New(.Tls, msg)
+}

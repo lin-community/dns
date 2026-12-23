@@ -1,0 +1,95 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.encoding
+import std.testing
+
+fun BenchHex(hex: String) -> List[U8] {
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < hex.Len() {
+		let b = hex.ByteAt(i)
+		if b != b' ' && b != b'\n' && b != b'\r' && b != b'\t' {
+			sb.AppendByte(b)
+		}
+		i += 1
+	}
+	match encoding.HexDecode(sb.Build()) {
+		.Ok(raw) => raw
+		.Err(_) => panic "invalid bench hex fixture"
+	}
+}
+
+@Bench
+fun BenchEncodeQuery(b: ^testing.Bench) {
+	let names: List[String] = ["example.com", "api.service.internal", "sub1.sub2.sub3.example.org", "_ldap._tcp.dc.example.net"]
+	let idx: List[I64] = [0]
+	b.Iter(() => {
+		let i = idx[0]
+		let name = names[i & 3]
+		let txid = (i & 0xFFFF) as U16
+		let wire = match EncodeQuery(txid, name, .A) {
+			.Ok(w) => w
+			.Err(e) => panic e.ToString()
+		}
+		idx.Set(0, i + 1)
+		b.Keep(wire)
+	})
+}
+
+@Bench
+fun BenchDecodeAResponse(b: ^testing.Bench) {
+	let pkt1 = BenchHex("1234 8180 0001 0001 0000 0000 076578616d706c65 03636f6d 00 0001 0001 c00c 0001 0001 0000012c 0004 5db8d822")
+	let pkt2 = BenchHex("5678 8180 0001 0001 0000 0000 03617069 076578616d706c65 036f7267 00 0001 0001 c00c 0001 0001 0000003c 0004 c6336407")
+	let samples: List[List[U8]] = [pkt1, pkt2]
+	let idx: List[I64] = [0]
+	b.Iter(() => {
+		let i = idx[0]
+		let pkt = samples[i & 1]
+		let msg = match DecodeMessage(pkt.AsSlice()) {
+			.Ok(m) => m
+			.Err(e) => panic e.ToString()
+		}
+		idx.Set(0, i + 1)
+		b.Keep(msg)
+	})
+}
+
+@Bench
+fun BenchDecodeSrvResponse(b: ^testing.Bench) {
+	let pkt1 = BenchHex("abcd 8180 0001 0001 0000 0000 055f6c646170 045f746370 076578616d706c65 03636f6d 00 0021 0001 c00c 0021 0001 00000e10 000d 000a 0014 0185 046c646170 c017")
+	let pkt2 = BenchHex("bcde 8180 0001 0001 0000 0000 045f736970 045f746370 076578616d706c65 036f7267 00 0021 0001 c00c 0021 0001 0000012c 000d 0005 000a 13c5 046d61696c c016")
+	let samples: List[List[U8]] = [pkt1, pkt2]
+	let idx: List[I64] = [0]
+	b.Iter(() => {
+		let i = idx[0]
+		let pkt = samples[i & 1]
+		let msg = match DecodeMessage(pkt.AsSlice()) {
+			.Ok(m) => m
+			.Err(e) => panic e.ToString()
+		}
+		idx.Set(0, i + 1)
+		b.Keep(msg)
+	})
+}
+
+@Bench
+fun BenchDecodeCompressedName(b: ^testing.Bench) {
+	// 8-hop non-cyclic pointer chain resolving to a 4-label domain name.
+	let buf = BenchHex("1234 8180 0001 0000 0000 0000")
+	var j: I64 = 0
+	for j < 8 {
+		let next = 12 + (j + 1) * 2
+		buf.Push((0xC0 | next >> 8 & 0x3F) as U8)
+		buf.Push((next & 0xFF) as U8)
+		j += 1
+	}
+	let tail = BenchHex("03617069 0470726f64 076578616d706c65 03636f6d 00 0001 0001")
+	buf.AppendSlice(tail.AsSlice())
+	b.Iter(() => {
+		let msg = match DecodeMessage(buf.AsSlice()) {
+			.Ok(m) => m
+			.Err(e) => panic e.ToString()
+		}
+		b.Keep(msg)
+	})
+}

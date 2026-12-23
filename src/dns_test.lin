@@ -1,0 +1,701 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.encoding
+import std.testing
+
+fun HexToBytes(hex: String) -> List[U8] {
+	let sb = StringBuilder.New()
+	var i: I64 = 0
+	for i < hex.Len() {
+		let b = hex.ByteAt(i)
+		if b != b' ' && b != b'\n' && b != b'\r' && b != b'\t' {
+			sb.AppendByte(b)
+		}
+		i += 1
+	}
+	match encoding.HexDecode(sb.Build()) {
+		.Ok(raw) => raw
+		.Err(_) => panic "invalid test hex fixture"
+	}
+}
+
+fun BytesHex(data: List[U8]) -> String {
+	encoding.HexEncode(data.AsSlice())
+}
+
+fun RepeatChar(ch: U8, count: I64) -> String {
+	let out = List[U8].WithCapacity(count)
+	var i: I64 = 0
+	for i < count {
+		out.Push(ch)
+		i += 1
+	}
+	String.FromBytes(out.AsSlice())
+}
+
+fun ExpectErrKind(t: ^testing.Test, r: DnsMessage ! DnsError, expected: DnsErrorKind, label: String) {
+	match r {
+		.Ok(_) => t.Fail(label + ": expected error " + expected.ToString() + ", got Ok")
+		.Err(e) => t.Assert(e.Kind() == expected, label + ": got " + e.Kind().ToString() + " (" + e.Message() + "), want " + expected.ToString())
+	}
+}
+
+fun ExpectBytesErrKind(t: ^testing.Test, r: List[U8] ! DnsError, expected: DnsErrorKind, label: String) {
+	match r {
+		.Ok(_) => t.Fail(label + ": expected error " + expected.ToString() + ", got Ok")
+		.Err(e) => t.Assert(e.Kind() == expected, label + ": got " + e.Kind().ToString() + " (" + e.Message() + "), want " + expected.ToString())
+	}
+}
+
+fun ExpectUnitErrKind(t: ^testing.Test, r: Unit ! DnsError, expected: DnsErrorKind, label: String) {
+	match r {
+		.Ok(_) => t.Fail(label + ": expected error " + expected.ToString() + ", got Ok")
+		.Err(e) => t.Assert(e.Kind() == expected, label + ": got " + e.Kind().ToString() + " (" + e.Message() + "), want " + expected.ToString())
+	}
+}
+
+// ============================================================================
+// Layer 3 (placed first per C19): Concurrent --race codec stress (4 workers)
+// ============================================================================
+
+@Test
+fun TestConcurrentCodecRaceStress(t: ^testing.Test) {
+	// Shared immutable RFC 1035 golden response packets decoded concurrently by 4 workers.
+	let aResp = HexToBytes("1234 8180 0001 0001 0000 0000 076578616d706c65 03636f6d 00 0001 0001 c00c 0001 0001 0000012c 0004 5db8d822")
+	let srvResp = HexToBytes("abcd 8180 0001 0001 0000 0000 055f6c646170 045f746370 076578616d706c65 03636f6d 00 0021 0001 c00c 0021 0001 00000e10 000d 000a 0014 0185 046c646170 c017")
+	let loopPkt = HexToBytes("1234 8180 0001 0000 0000 0000 c00c 0001 0001")
+
+	let workers = List[Task[I64]].WithCapacity(4)
+	var w: I64 = 0
+	for w < 4 {
+		let wid = w
+		let task = spawn {
+			var okCount: I64 = 0
+			var iter: I64 = 0
+			for iter < 250 {
+				let txid = (wid * 1000 + iter & 0xFFFF) as U16
+				match EncodeQuery(txid, "example.com", .A) {
+					.Ok(q) => {
+						if q.Len() == 29 {
+							okCount += 1
+						}
+					}
+					.Err(_) => {}
+				}
+				match DecodeMessage(aResp.AsSlice()) {
+					.Ok(m) => {
+						if m.answers.Len() == 1 {
+							match m.answers[0].FormatIp() {
+								.Some(ip) => {
+									if ip == "93.184.216.34" {
+										okCount += 1
+									}
+								}
+								.None => {}
+							}
+						}
+					}
+					.Err(_) => {}
+				}
+				match DecodeMessage(srvResp.AsSlice()) {
+					.Ok(m) => {
+						if m.answers.Len() == 1 {
+							okCount += 1
+						}
+					}
+					.Err(_) => {}
+				}
+				match DecodeMessage(loopPkt.AsSlice()) {
+					.Ok(_) => {}
+					.Err(e) => {
+						if e.Kind() == .PointerLoop {
+							okCount += 1
+						}
+					}
+				}
+				iter += 1
+			}
+			okCount
+		}
+		workers.Push(task)
+		w += 1
+	}
+	var total: I64 = 0
+	for task in workers {
+		total += task.Join()
+	}
+	t.Equal(total, 4 * 250 * 4)
+}
+
+// ============================================================================
+// Layer 1: RFC 1035 / 3596 / 2782 / 6891 Hex Golden Packets & Record Codecs
+// ============================================================================
+
+@Test
+fun TestEncodeQueryGoldenHex(t: ^testing.Test) {
+	match EncodeQuery(0x1234u16, "example.com", .A) {
+		.Ok(wire) => {
+			let expected = "123401000001000000000000076578616d706c6503636f6d0000010001"
+			t.Equal(BytesHex(wire), expected)
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	// Trailing dot FQDN produces identical wire bytes.
+	match EncodeQuery(0x1234u16, "example.com.", .A) {
+		.Ok(wire) => {
+			let expected = "123401000001000000000000076578616d706c6503636f6d0000010001"
+			t.Equal(BytesHex(wire), expected)
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+}
+
+@Test
+fun TestEncodeQueryWithEdns0(t: ^testing.Test) {
+	match EncodeQueryWithEdns(0x4242u16, "example.com", .AAAA, 4096) {
+		.Ok(wire) => {
+			match DecodeMessage(wire.AsSlice()) {
+				.Ok(msg) => {
+					t.Equal(msg.txid as I64, 0x4242)
+					t.Assert(!msg.qr, "query QR must be false")
+					t.Assert(msg.rd, "query RD must be true")
+					t.Equal(msg.questions.Len(), 1)
+					t.Equal(msg.additionals.Len(), 1)
+					match msg.EdnsUdpSize() {
+						.Some(sz) => t.Equal(sz as I64, 4096)
+						.None => t.Fail("missing EDNS0 OPT record")
+					}
+				}
+				.Err(e) => t.Fail(e.ToString())
+			}
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+}
+
+@Test
+fun TestDecodeAResponseCompressedGolden(t: ^testing.Test) {
+	// RFC 1035 A response for example.com -> 93.184.216.34 using pointer 0xC00C.
+	let pkt = HexToBytes("1234 8180 0001 0001 0000 0000 076578616d706c65 03636f6d 00 0001 0001 c00c 0001 0001 0000012c 0004 5db8d822")
+	match DecodeMessage(pkt.AsSlice()) {
+		.Ok(msg) => {
+			t.Equal(msg.txid as I64, 0x1234)
+			t.Assert(msg.qr, "QR must be 1")
+			t.Assert(msg.rd, "RD must be 1")
+			t.Assert(msg.ra, "RA must be 1")
+			t.Assert(!msg.tc, "TC must be 0")
+			t.Equal(msg.rcode as I64, 0)
+			t.Equal(msg.questions.Len(), 1)
+			t.Equal(msg.questions[0].name, "example.com")
+			t.Assert(msg.questions[0].qtype == .A, "qtype must be A")
+			t.Equal(msg.answers.Len(), 1)
+			let rr = msg.answers[0]
+			t.Equal(rr.name, "example.com")
+			t.Equal(rr.ttl as I64, 300)
+			match rr.FormatIp() {
+				.Some(ip) => t.Equal(ip, "93.184.216.34")
+				.None => t.Fail("expected IPv4 answer")
+			}
+			match msg.ValidateResponseFor(0x1234u16, DnsQuestion.New("EXAMPLE.COM.", .A)) {
+				.Ok(_) => {}
+				.Err(e) => t.Fail("case-insensitive FQDN match failed: " + e.ToString())
+			}
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+}
+
+@Test
+fun TestDecodeAaaaResponseGolden(t: ^testing.Test) {
+	// example.com AAAA -> 2606:2800:220:1:248:1893:25c8:1946
+	let pkt = HexToBytes("5678 8180 0001 0001 0000 0000 076578616d706c65 03636f6d 00 001c 0001 c00c 001c 0001 00000e10 0010 26062800022000010248189325c81946")
+	match DecodeMessage(pkt.AsSlice()) {
+		.Ok(msg) => {
+			t.Equal(msg.answers.Len(), 1)
+			match msg.answers[0].FormatIp() {
+				.Some(ip) => t.Equal(ip, "2606:2800:220:1:248:1893:25c8:1946")
+				.None => t.Fail("expected IPv6 answer")
+			}
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+}
+
+@Test
+fun TestDecodeSrvCompressedGolden(t: ^testing.Test) {
+	// _ldap._tcp.example.com SRV 10 20 389 ldap.example.com (target compresses example.com at 0x17)
+	let pkt = HexToBytes("abcd 8180 0001 0001 0000 0000 055f6c646170 045f746370 076578616d706c65 03636f6d 00 0021 0001 c00c 0021 0001 00000e10 000d 000a 0014 0185 046c646170 c017")
+	match DecodeMessage(pkt.AsSlice()) {
+		.Ok(msg) => {
+			t.Equal(msg.questions[0].name, "_ldap._tcp.example.com")
+			t.Equal(msg.answers.Len(), 1)
+			let rr = msg.answers[0]
+			t.Equal(rr.name, "_ldap._tcp.example.com")
+			match rr.data {
+				.SRV(srv) => {
+					t.Equal(srv.priority as I64, 10)
+					t.Equal(srv.weight as I64, 20)
+					t.Equal(srv.port as I64, 389)
+					t.Equal(srv.target, "ldap.example.com")
+				}
+				_ => t.Fail("expected SRV record")
+			}
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+}
+
+@Test
+fun TestDecodeMultiSegmentTxtGolden(t: ^testing.Test) {
+	// example.com TXT with 3 segments: "v=spf1 ", "include:_spf.example.com", " -all"
+	let seg1 = "07763d7370663120"
+	let seg2 = "18696e636c7564653a5f7370662e6578616d706c652e636f6d"
+	let seg3 = "05202d616c6c"
+	let pkt = HexToBytes("2222 8180 0001 0001 0000 0000 076578616d706c65 03636f6d 00 0010 0001 c00c 0010 0001 0000003c 0027 " + seg1 + seg2 + seg3)
+	match DecodeMessage(pkt.AsSlice()) {
+		.Ok(msg) => {
+			t.Equal(msg.answers.Len(), 1)
+			let rr = msg.answers[0]
+			t.Equal(rr.JoinTxt(), "v=spf1 include:_spf.example.com -all")
+			match rr.data {
+				.TXT(parts) => {
+					t.Equal(parts.Len(), 3)
+					t.Equal(parts[0], "v=spf1 ")
+					t.Equal(parts[1], "include:_spf.example.com")
+					t.Equal(parts[2], " -all")
+				}
+				_ => t.Fail("expected TXT record")
+			}
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+}
+
+@Test
+fun TestDecodeChainedCnameAndARecords(t: ^testing.Test) {
+	// Query www.example.com A -> CNAME example.com (0xC010) + A 93.184.216.34
+	let pkt = HexToBytes("3333 8180 0001 0002 0000 0000 03777777 076578616d706c65 03636f6d 00 0001 0001 c00c 0005 0001 00000078 0002 c010 c010 0001 0001 0000003c 0004 5db8d822")
+	match DecodeMessage(pkt.AsSlice()) {
+		.Ok(msg) => {
+			t.Equal(msg.answers.Len(), 2)
+			match msg.answers[0].data {
+				.CNAME(target) => t.Equal(target, "example.com")
+				_ => t.Fail("expected CNAME")
+			}
+			t.Equal(msg.answers[1].name, "example.com")
+			match msg.answers[1].FormatIp() {
+				.Some(ip) => t.Equal(ip, "93.184.216.34")
+				.None => t.Fail("expected A record")
+			}
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+}
+
+@Test
+fun TestRoundTripAllRecordTypes(t: ^testing.Test) {
+	var v4 = Array[U8, 4].Zero()
+	v4[0] = 192u8
+	v4[1] = 0u8
+	v4[2] = 2u8
+	v4[3] = 1u8
+	var v6 = Array[U8, 16].Zero()
+	v6[0] = 0x20u8
+	v6[1] = 0x01u8
+	v6[2] = 0x0du8
+	v6[3] = 0xb8u8
+	v6[15] = 0x01u8
+	let msg = DnsMessage{
+		txid: 0xBEEFu16
+		qr: true
+		opcode: 0u8
+		aa: true
+		tc: false
+		rd: true
+		ra: true
+		z: 0u8
+		rcode: 0u8
+		questions: [DnsQuestion.New("example.com", .A)]
+		answers: [DnsRecord{
+			name: "example.com"
+			rtype: .A
+			rclass: DNS_CLASS_IN
+			ttl: 60u32
+			data: .A(v4)
+		}, DnsRecord{
+			name: "example.com"
+			rtype: .AAAA
+			rclass: DNS_CLASS_IN
+			ttl: 120u32
+			data: .AAAA(v6)
+		}, DnsRecord{
+			name: "www.example.com"
+			rtype: .CNAME
+			rclass: DNS_CLASS_IN
+			ttl: 180u32
+			data: .CNAME("example.com")
+		}, DnsRecord{
+			name: "example.com"
+			rtype: .MX
+			rclass: DNS_CLASS_IN
+			ttl: 300u32
+			data: .MX(MxData{ preference: 10u16; exchange: "mail.example.com" })
+		}, DnsRecord{
+			name: "example.com"
+			rtype: .TXT
+			rclass: DNS_CLASS_IN
+			ttl: 60u32
+			data: .TXT(["hello", " ", "world"])
+		}, DnsRecord{
+			name: "_svc._tcp.example.com"
+			rtype: .SRV
+			rclass: DNS_CLASS_IN
+			ttl: 60u32
+			data: .SRV(SrvData{
+				priority: 5u16
+				weight: 10u16
+				port: 443u16
+				target: "svc.example.com"
+			})
+		}, DnsRecord{
+			name: "1.2.0.192.in-addr.arpa"
+			rtype: .PTR
+			rclass: DNS_CLASS_IN
+			ttl: 600u32
+			data: .PTR("host.example.com")
+		}, DnsRecord{
+			name: "example.com"
+			rtype: .NS
+			rclass: DNS_CLASS_IN
+			ttl: 3600u32
+			data: .NS("ns1.example.com")
+		}, DnsRecord{
+			name: "example.com"
+			rtype: .Unknown(257u16)
+			rclass: DNS_CLASS_IN
+			ttl: 300u32
+			data: .Raw([0u8, 5u8, b'i', b's', b's', b'u', b'e'])
+		}]
+		authorities: []
+		additionals: [DnsRecord{
+			name: ""
+			rtype: .OPT
+			rclass: 4096u16
+			ttl: 0u32
+			data: .OPT(OptData{
+				udpPayloadSize: 4096u16
+				extRcode: 0u8
+				version: 0u8
+				flags: 0u16
+				options: []
+			})
+		}]
+	}
+	let wire = match EncodeMessage(msg) {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	match DecodeMessage(wire.AsSlice()) {
+		.Ok(dec) => {
+			t.Equal(dec.txid as I64, 0xBEEF)
+			t.Assert(dec.aa, "AA mismatch")
+			t.Equal(dec.answers.Len(), 9)
+			match dec.answers[0].FormatIp() {
+				.Some(s) => t.Equal(s, "192.0.2.1")
+				.None => t.Fail("missing A")
+			}
+			match dec.answers[1].FormatIp() {
+				.Some(s) => t.Equal(s, "2001:db8::1")
+				.None => t.Fail("missing AAAA")
+			}
+			match dec.answers[3].data {
+				.MX(mx) => {
+					t.Equal(mx.preference as I64, 10)
+					t.Equal(mx.exchange, "mail.example.com")
+				}
+				_ => t.Fail("expected MX")
+			}
+			t.Equal(dec.answers[4].JoinTxt(), "hello world")
+			match dec.answers[5].data {
+				.SRV(srv) => {
+					t.Equal(srv.port as I64, 443)
+					t.Equal(srv.target, "svc.example.com")
+				}
+				_ => t.Fail("expected SRV")
+			}
+			match dec.answers[6].data {
+				.PTR(p) => t.Equal(p, "host.example.com")
+				_ => t.Fail("expected PTR")
+			}
+			match dec.answers[7].data {
+				.NS(ns) => t.Equal(ns, "ns1.example.com")
+				_ => t.Fail("expected NS")
+			}
+			match dec.answers[8].data {
+				.Raw(b) => t.Equal(b.Len(), 7)
+				_ => t.Fail("expected Raw unknown RR")
+			}
+			match dec.EdnsUdpSize() {
+				.Some(sz) => t.Equal(sz as I64, 4096)
+				.None => t.Fail("missing EDNS0 OPT")
+			}
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+}
+
+@Test
+fun TestTcpFramingHelpers(t: ^testing.Test) {
+	let q = match EncodeQuery(0x0102u16, "a.test", .A) {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	match FrameTcpMessage(q.AsSlice()) {
+		.Ok(framed) => {
+			t.Equal(framed.Len(), q.Len() + 2)
+			match DecodeTcpLength(framed.AsSlice()[0..2]) {
+				.Ok(n) => t.Equal(n, q.Len())
+				.Err(e) => t.Fail(e.ToString())
+			}
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	let empty: List[U8] = []
+	ExpectBytesErrKind(t, FrameTcpMessage(empty.AsSlice()), .InvalidPacket, "empty TCP frame")
+	let zeroLen: List[U8] = [0u8, 0u8]
+	match DecodeTcpLength(zeroLen.AsSlice()) {
+		.Ok(_) => t.Fail("zero TCP len must fail")
+		.Err(e) => t.Assert(e.Kind() == .InvalidPacket, "want InvalidPacket")
+	}
+}
+
+// ============================================================================
+// Layer 2: Adversarial & Security Matrix
+// ============================================================================
+
+fun MakePointerChain(jumps: I64) -> List[U8] {
+	let buf = HexToBytes("1234 8180 0001 0000 0000 0000")
+	var i: I64 = 0
+	for i < jumps {
+		let next = 12 + (i + 1) * 2
+		buf.Push((0xC0 | next >> 8 & 0x3F) as U8)
+		buf.Push((next & 0xFF) as U8)
+		i += 1
+	}
+	buf.Push(1u8)
+	buf.Push(b'a')
+	buf.Push(0u8)
+	buf.Push(0u8)
+	buf.Push(1u8)
+	buf.Push(0u8)
+	buf.Push(1u8)
+	buf
+}
+
+@Test
+fun TestPointerLoopAndJumpLimitDetection(t: ^testing.Test) {
+	// 1. Self-referential pointer: offset 12 -> 12
+	let selfLoop = HexToBytes("1234 8180 0001 0000 0000 0000 c00c 0001 0001")
+	ExpectErrKind(t, DecodeMessage(selfLoop.AsSlice()), .PointerLoop, "self loop")
+
+	// 2. Mutual pointer cycle: offset 12 -> 14, offset 14 -> 12
+	let mutualLoop = HexToBytes("1234 8180 0001 0000 0000 0000 c00e c00c 0001 0001")
+	ExpectErrKind(t, DecodeMessage(mutualLoop.AsSlice()), .PointerLoop, "mutual loop")
+
+	// 3. 3-node pointer cycle: 12 -> 14 -> 16 -> 12
+	let triLoop = HexToBytes("1234 8180 0001 0000 0000 0000 c00e c010 c00c 0001 0001")
+	ExpectErrKind(t, DecodeMessage(triLoop.AsSlice()), .PointerLoop, "3-node loop")
+
+	// 4. Non-cyclic jump chain exact boundary: maxPointerJumps=16 passes, 17 fails.
+	let chain16 = MakePointerChain(16)
+	match DecodeMessage(chain16.AsSlice()) {
+		.Ok(m) => t.Equal(m.questions[0].name, "a")
+		.Err(e) => t.Fail("16 jumps should succeed: " + e.ToString())
+	}
+	let chain17 = MakePointerChain(17)
+	ExpectErrKind(t, DecodeMessage(chain17.AsSlice()), .PointerLoop, "17 jumps exceeds default maxPointerJumps=16")
+
+	// 5. Pointer targeting DNS header (< 12) -> InvalidPacket
+	let hdrPtr = HexToBytes("1234 8180 0001 0000 0000 0000 c000 0001 0001")
+	ExpectErrKind(t, DecodeMessage(hdrPtr.AsSlice()), .InvalidPacket, "pointer into header")
+
+	// 6. Pointer out of range -> Truncated
+	let oobPtr = HexToBytes("1234 8180 0001 0000 0000 0000 c0ff")
+	ExpectErrKind(t, DecodeMessage(oobPtr.AsSlice()), .Truncated, "pointer OOB")
+
+	// 7. Reserved label tag bits (0x40, 0x80) -> InvalidPacket
+	let badTag = HexToBytes("1234 8180 0001 0000 0000 0000 4161 00 0001 0001")
+	ExpectErrKind(t, DecodeMessage(badTag.AsSlice()), .InvalidPacket, "reserved label tag 0x40")
+}
+
+@Test
+fun TestLabelAndDomainLengthBoundaries(t: ^testing.Test) {
+	// Label length boundary: 63 OK, 64 LimitExceeded.
+	let lbl63 = RepeatChar(b'a', 63)
+	match EncodeQuery(1u16, lbl63 + ".com", .A) {
+		.Ok(w) => {
+			match DecodeMessage(w.AsSlice()) {
+				.Ok(m) => t.Equal(m.questions[0].name, lbl63 + ".com")
+				.Err(e) => t.Fail("63B label decode failed: " + e.ToString())
+			}
+		}
+		.Err(e) => t.Fail("63B label encode failed: " + e.ToString())
+	}
+	let lbl64 = RepeatChar(b'a', 64)
+	ExpectBytesErrKind(t, EncodeQuery(1u16, lbl64 + ".com", .A), .LimitExceeded, "64B label encode")
+
+	// Wire length boundary: 4 labels of 63,63,63,61 -> 64+64+64+62+1 = 255 wire bytes (OK).
+	let maxName = RepeatChar(b'a', 63) + "." + RepeatChar(b'b', 63) + "." + RepeatChar(b'c', 63) + "." + RepeatChar(b'd', 61)
+	match EncodeQuery(2u16, maxName, .A) {
+		.Ok(w) => {
+			match DecodeMessage(w.AsSlice()) {
+				.Ok(m) => t.Equal(m.questions[0].name, maxName)
+				.Err(e) => t.Fail("255B wire name decode failed: " + e.ToString())
+			}
+		}
+		.Err(e) => t.Fail("255B wire name encode failed: " + e.ToString())
+	}
+	let tooLong = maxName + "x"
+	ExpectBytesErrKind(t, EncodeQuery(2u16, tooLong, .A), .LimitExceeded, "256B wire name encode")
+
+	// Wire-level >255B decoded domain name must be rejected (4 * 64 + 1 = 257 bytes).
+	let bomb2 = HexToBytes("1234 8180 0001 0000 0000 0000")
+	var sec: I64 = 0
+	for sec < 4 {
+		bomb2.Push(63u8)
+		var j: I64 = 0
+		for j < 63 {
+			bomb2.Push((b'a' as I64 + sec) as U8)
+			j += 1
+		}
+		sec += 1
+	}
+	bomb2.Push(0u8)
+	bomb2.Push(0u8)
+	bomb2.Push(1u8)
+	bomb2.Push(0u8)
+	bomb2.Push(1u8)
+	ExpectErrKind(t, DecodeMessage(bomb2.AsSlice()), .LimitExceeded, "decoded 257B domain name")
+
+	// Empty interior label & control byte.
+	ExpectBytesErrKind(t, EncodeQuery(1u16, "a..b.com", .A), .InvalidPacket, "empty interior label")
+	ExpectBytesErrKind(t, EncodeQuery(1u16, "a\0b.com", .A), .InvalidPacket, "null byte in domain")
+}
+
+@Test
+fun TestPreAllocLimitsAndTruncation(t: ^testing.Test) {
+	// Oversized QDCOUNT claiming 5000 records must fail with LimitExceeded before allocation.
+	let huge = HexToBytes("1234 8180 1388 0000 0000 0000")
+	ExpectErrKind(t, DecodeMessage(huge.AsSlice()), .LimitExceeded, "oversized QDCOUNT")
+
+	// Exact maxPacketBytes boundary.
+	let pkt = HexToBytes("1234 0100 0001 0000 0000 0000 076578616d706c65 03636f6d 00 0001 0001")
+	let okLim = DnsLimits{ maxPacketBytes: pkt.Len(); maxPointerJumps: 16; maxRecords: 1024 }
+	match DecodeMessageWithLimits(pkt.AsSlice(), okLim) {
+		.Ok(m) => t.Equal(m.txid as I64, 0x1234)
+		.Err(e) => t.Fail("exact maxPacketBytes should pass: " + e.ToString())
+	}
+	let tightLim = DnsLimits{ maxPacketBytes: pkt.Len() - 1; maxPointerJumps: 16; maxRecords: 1024 }
+	ExpectErrKind(t, DecodeMessageWithLimits(pkt.AsSlice(), tightLim), .LimitExceeded, "maxPacketBytes - 1")
+
+	// Truncated header (<12 B), wrong A RDLENGTH, truncated TXT segment.
+	let shortHdr = HexToBytes("1234 8180 0001")
+	ExpectErrKind(t, DecodeMessage(shortHdr.AsSlice()), .Truncated, "short header")
+	let badARd = HexToBytes("1234 8180 0001 0001 0000 0000 0161 00 0001 0001 c00c 0001 0001 0000000a 0003 010203")
+	ExpectErrKind(t, DecodeMessage(badARd.AsSlice()), .InvalidPacket, "A rdlen=3")
+	let badTxt = HexToBytes("1234 8180 0001 0001 0000 0000 0161 00 0010 0001 c00c 0010 0001 0000000a 0004 0a616263")
+	ExpectErrKind(t, DecodeMessage(badTxt.AsSlice()), .Truncated, "TXT segment overflows RDATA")
+}
+
+@Test
+fun TestAntiSpoofingValidation(t: ^testing.Test) {
+	let q = DnsQuestion.New("example.com", .A)
+	let validPkt = HexToBytes("1234 8180 0001 0001 0000 0000 076578616d706c65 03636f6d 00 0001 0001 c00c 0001 0001 0000012c 0004 5db8d822")
+	let validMsg = match DecodeMessage(validPkt.AsSlice()) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	// Txid mismatch.
+	ExpectUnitErrKind(t, ValidateResponse(validMsg, 0x9999u16, q), .TxidMismatch, "wrong txid")
+	// Question name mismatch.
+	ExpectUnitErrKind(t, ValidateResponse(validMsg, 0x1234u16, DnsQuestion.New("evil.com", .A)), .InvalidPacket, "wrong qname")
+	// Question type mismatch.
+	ExpectUnitErrKind(t, ValidateResponse(validMsg, 0x1234u16, DnsQuestion.New("example.com", .AAAA)), .InvalidPacket, "wrong qtype")
+	// QR == 0 spoof packet.
+	let spoofQr = HexToBytes("1234 0180 0001 0001 0000 0000 076578616d706c65 03636f6d 00 0001 0001 c00c 0001 0001 0000012c 0004 5db8d822")
+	match DecodeMessage(spoofQr.AsSlice()) {
+		.Ok(m) => ExpectUnitErrKind(t, ValidateResponse(m, 0x1234u16, q), .InvalidPacket, "QR=0 spoof")
+		.Err(e) => t.Fail(e.ToString())
+	}
+}
+
+// ============================================================================
+// Layer 3: Large Round-Trip Stress (2,000 iterations)
+// ============================================================================
+
+@Test
+fun TestCodecRoundTripStress2000(t: ^testing.Test) {
+	var i: I64 = 0
+	for i < 2000 {
+		let txid = (i * 31 + 7 & 0xFFFF) as U16
+		let host = "node" + (i % 100).ToString() + ".svc" + (i % 17).ToString() + ".internal"
+		var octs = Array[U8, 4].Zero()
+		octs[0] = 10u8
+		octs[1] = (i >> 8 & 0xFF) as U8
+		octs[2] = (i & 0xFF) as U8
+		octs[3] = (i * 7 & 0xFF) as U8
+		let msg = DnsMessage{
+			txid: txid
+			qr: true
+			opcode: 0u8
+			aa: false
+			tc: false
+			rd: true
+			ra: true
+			z: 0u8
+			rcode: 0u8
+			questions: [DnsQuestion.New(host, .A)]
+			answers: [DnsRecord{
+				name: host
+				rtype: .A
+				rclass: DNS_CLASS_IN
+				ttl: (60 + i % 300) as U32
+				data: .A(octs)
+			}]
+			authorities: []
+			additionals: []
+		}
+		let wire = match EncodeMessage(msg) {
+			.Ok(w) => w
+			.Err(e) => {
+				t.Fail("encode failed at " + i.ToString() + ": " + e.ToString())
+				return
+			}
+		}
+		let dec = match DecodeMessage(wire.AsSlice()) {
+			.Ok(d) => d
+			.Err(e) => {
+				t.Fail("decode failed at " + i.ToString() + ": " + e.ToString())
+				return
+			}
+		}
+		t.Equal(dec.txid as I64, txid as I64)
+		t.Equal(dec.answers.Len(), 1)
+		match dec.answers[0].data {
+			.A(got) => {
+				t.Assert(got[0] == octs[0] && got[1] == octs[1] && got[2] == octs[2] && got[3] == octs[3], "IP mismatch at " + i.ToString())
+			}
+			_ => t.Fail("expected A record")
+		}
+		i += 1
+	}
+}

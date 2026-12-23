@@ -1,0 +1,326 @@
+//! Pure Sans-IO RFC 1035 DNS wire decoder with strict compression pointer loop detection.
+
+struct DecodedName {
+	name: String
+	nextPos: I64
+}
+
+/// Decodes an RFC 1035 domain name starting at `start`, enforcing loop detection, `maxPointerJumps`,
+/// label length `<= 63 B`, and total wire length `<= 255 B`.
+fun DecodeNameAt(data: Slice[U8], start: I64, limits: DnsLimits) -> DecodedName ! DnsError {
+	let totalLen = data.Len()
+	if start < 0 || start >= totalLen {
+		return .Err(ErrTruncated("domain name offset out of range"))
+	}
+	var cur = start
+	var nextPos = start
+	var jumped = false
+	var jumps: I64 = 0
+	var wireLen: I64 = 0
+	var labelCount: I64 = 0
+	// Track visited jump offsets on stack (16 allowed jumps + start = 17; fall back to cap for larger limits).
+	var visited = Array[I64, 32].Zero()
+	var visitedLen: I64 = 1
+	visited[0] = start
+	let sb = StringBuilder.New()
+
+	for {
+		if cur >= totalLen { return .Err(ErrTruncated("truncated domain name")) }
+		let b = data[cur]
+		let tag = b & 0xC0u8
+		if b == 0u8 {
+			wireLen += 1
+			if wireLen > MAX_DNS_NAME_WIRE_LEN {
+				return .Err(ErrLimitExceeded("decoded domain name exceeds 255 wire bytes"))
+			}
+			if !jumped {
+				nextPos = cur + 1
+			}
+			return .Ok(DecodedName{ name: sb.Build(); nextPos: nextPos })
+		}
+		if tag == 0xC0u8 {
+			if cur + 1 >= totalLen {
+				return .Err(ErrTruncated("truncated compression pointer"))
+			}
+			let target = (b & 0x3Fu8) as I64 << 8 | data[cur + 1] as I64
+			if target < DNS_HEADER_LEN {
+				return .Err(ErrInvalidPacket("compression pointer targets DNS header"))
+			}
+			if target >= totalLen {
+				return .Err(ErrTruncated("compression pointer target out of range"))
+			}
+			if target == cur {
+				return .Err(ErrPointerLoop("self-referential compression pointer"))
+			}
+			var vi: I64 = 0
+			for vi < visitedLen {
+				if visited[vi] == target {
+					return .Err(ErrPointerLoop("compression pointer cycle detected"))
+				}
+				vi += 1
+			}
+			jumps += 1
+			if jumps > limits.maxPointerJumps {
+				return .Err(ErrPointerLoop("compression pointer jump limit exceeded"))
+			}
+			if visitedLen < 32 {
+				visited[visitedLen] = target
+				visitedLen += 1
+			}
+			if !jumped {
+				nextPos = cur + 2
+				jumped = true
+			}
+			cur = target
+			continue
+		}
+		if tag != 0u8 {
+			return .Err(ErrInvalidPacket("invalid reserved DNS label type bits"))
+		}
+		let labelLen = b as I64
+		if labelLen > MAX_DNS_LABEL_LEN {
+			return .Err(ErrLimitExceeded("decoded domain label exceeds 63 bytes"))
+		}
+		let labelStart = cur + 1
+		let labelEnd = labelStart + labelLen
+		if labelEnd > totalLen { return .Err(ErrTruncated("truncated domain label")) }
+		wireLen += 1 + labelLen
+		if wireLen + 1 > MAX_DNS_NAME_WIRE_LEN {
+			return .Err(ErrLimitExceeded("decoded domain name exceeds 255 wire bytes"))
+		}
+		if labelCount > 0 {
+			sb.AppendByte(b'.')
+		}
+		sb.AppendSlice(data[labelStart..labelEnd])
+		labelCount += 1
+		cur = labelEnd
+	}
+	.Err(ErrInvalidPacket("unreachable"))
+}
+
+fun DecodeRecordData(data: Slice[U8], rtype: RecordType, rclass: U16, ttl: U32, rdStart: I64, rdLen: I64, limits: DnsLimits) -> RecordData ! DnsError {
+	let rdEnd = rdStart + rdLen
+	if rdEnd > data.Len() { return .Err(ErrTruncated("truncated record RDATA")) }
+	match rtype {
+		.A => {
+			if rdLen != 4 { return .Err(ErrInvalidPacket("A record RDLENGTH must be 4")) }
+			var octs = Array[U8, 4].Zero()
+			octs[0] = data[rdStart]
+			octs[1] = data[rdStart + 1]
+			octs[2] = data[rdStart + 2]
+			octs[3] = data[rdStart + 3]
+			.Ok(.A(octs))
+		}
+		.AAAA => {
+			if rdLen != 16 {
+				return .Err(ErrInvalidPacket("AAAA record RDLENGTH must be 16"))
+			}
+			var octs = Array[U8, 16].Zero()
+			var i: I64 = 0
+			for i < 16 {
+				octs[i] = data[rdStart + i]
+				i += 1
+			}
+			.Ok(.AAAA(octs))
+		}
+		.CNAME => {
+			let d = try DecodeNameAt(data, rdStart, limits)
+			if d.nextPos != rdEnd {
+				return .Err(ErrInvalidPacket("CNAME RDATA length mismatch"))
+			}
+			.Ok(.CNAME(d.name))
+		}
+		.NS => {
+			let d = try DecodeNameAt(data, rdStart, limits)
+			if d.nextPos != rdEnd {
+				return .Err(ErrInvalidPacket("NS RDATA length mismatch"))
+			}
+			.Ok(.NS(d.name))
+		}
+		.PTR => {
+			let d = try DecodeNameAt(data, rdStart, limits)
+			if d.nextPos != rdEnd {
+				return .Err(ErrInvalidPacket("PTR RDATA length mismatch"))
+			}
+			.Ok(.PTR(d.name))
+		}
+		.MX => {
+			if rdLen < 3 { return .Err(ErrInvalidPacket("MX RDATA too short")) }
+			let pref = ReadU16Be(data, rdStart)
+			let d = try DecodeNameAt(data, rdStart + 2, limits)
+			if d.nextPos != rdEnd {
+				return .Err(ErrInvalidPacket("MX RDATA length mismatch"))
+			}
+			.Ok(.MX(MxData{ preference: pref; exchange: d.name }))
+		}
+		.TXT => {
+			let parts: List[String] = []
+			var pos = rdStart
+			for pos < rdEnd {
+				let segLen = data[pos] as I64
+				pos += 1
+				if pos + segLen > rdEnd {
+					return .Err(ErrTruncated("TXT character-string extends past RDATA"))
+				}
+				let s = String.FromBytes(data[pos..pos + segLen])
+				parts.Push(s)
+				pos += segLen
+			}
+			.Ok(.TXT(parts))
+		}
+		.SRV => {
+			if rdLen < 7 { return .Err(ErrInvalidPacket("SRV RDATA too short")) }
+			let priority = ReadU16Be(data, rdStart)
+			let weight = ReadU16Be(data, rdStart + 2)
+			let port = ReadU16Be(data, rdStart + 4)
+			let d = try DecodeNameAt(data, rdStart + 6, limits)
+			if d.nextPos != rdEnd {
+				return .Err(ErrInvalidPacket("SRV RDATA length mismatch"))
+			}
+			.Ok(.SRV(SrvData{
+				priority: priority
+				weight: weight
+				port: port
+				target: d.name
+			}))
+		}
+		.OPT => {
+			let opts = List[U8].WithCapacity(rdLen)
+			opts.AppendSlice(data[rdStart..rdEnd])
+			let extRcode = (ttl >> 24u32 & 0xFFu32) as U8
+			let version = (ttl >> 16u32 & 0xFFu32) as U8
+			let flags = (ttl & 0xFFFFu32) as U16
+			.Ok(.OPT(OptData{
+				udpPayloadSize: rclass
+				extRcode: extRcode
+				version: version
+				flags: flags
+				options: opts
+			}))
+		}
+		.Unknown(_) => {
+			let raw = List[U8].WithCapacity(rdLen)
+			raw.AppendSlice(data[rdStart..rdEnd])
+			.Ok(.Raw(raw))
+		}
+	}
+}
+
+/// Decodes an RFC 1035 DNS message using default `DnsLimits`.
+pub fun DecodeMessage(data: Slice[U8]) -> DnsMessage ! DnsError {
+	DecodeMessageWithLimits(data, DnsLimits.Default())
+}
+
+/// Decodes an RFC 1035 DNS message enforcing pre-allocation budgets and pointer loop detection.
+pub fun DecodeMessageWithLimits(data: Slice[U8], limits: DnsLimits) -> DnsMessage ! DnsError {
+	try limits.Validate()
+	if data.Len() > limits.maxPacketBytes {
+		return .Err(ErrLimitExceeded("DNS packet exceeds maxPacketBytes"))
+	}
+	if data.Len() < DNS_HEADER_LEN {
+		return .Err(ErrTruncated("DNS packet shorter than 12-byte header"))
+	}
+	let txid = ReadU16Be(data, 0)
+	let flags = ReadU16Be(data, 2)
+	let qdCount = ReadU16Be(data, 4) as I64
+	let anCount = ReadU16Be(data, 6) as I64
+	let nsCount = ReadU16Be(data, 8) as I64
+	let arCount = ReadU16Be(data, 10) as I64
+	let totalCount = qdCount + anCount + nsCount + arCount
+	if totalCount > limits.maxRecords {
+		return .Err(ErrLimitExceeded("DNS message record count exceeds maxRecords"))
+	}
+	let questions = List[DnsQuestion].WithCapacity(qdCount)
+	let answers = List[DnsRecord].WithCapacity(anCount)
+	let authorities = List[DnsRecord].WithCapacity(nsCount)
+	let additionals = List[DnsRecord].WithCapacity(arCount)
+
+	var pos: I64 = DNS_HEADER_LEN
+	var qi: I64 = 0
+	for qi < qdCount {
+		let d = try DecodeNameAt(data, pos, limits)
+		pos = d.nextPos
+		if pos + 4 > data.Len() { return .Err(ErrTruncated("truncated DNS question")) }
+		let qtype = RecordType.FromCode(ReadU16Be(data, pos))
+		let qclass = ReadU16Be(data, pos + 2)
+		pos += 4
+		questions.Push(DnsQuestion{ name: d.name; qtype: qtype; qclass: qclass })
+		qi += 1
+	}
+
+	var sec: I64 = 0
+	for sec < 3 {
+		let count = if sec == 0 {
+			anCount
+		} else if sec == 1 {
+			nsCount
+		} else {
+			arCount
+		}
+		var ri: I64 = 0
+		for ri < count {
+			let d = try DecodeNameAt(data, pos, limits)
+			pos = d.nextPos
+			if pos + 10 > data.Len() {
+				return .Err(ErrTruncated("truncated DNS resource record header"))
+			}
+			let rtype = RecordType.FromCode(ReadU16Be(data, pos))
+			let rclass = ReadU16Be(data, pos + 2)
+			let ttl = ReadU32Be(data, pos + 4)
+			let rdLen = ReadU16Be(data, pos + 8) as I64
+			pos += 10
+			let rdata = try DecodeRecordData(data, rtype, rclass, ttl, pos, rdLen, limits)
+			pos += rdLen
+			let rec = DnsRecord{
+				name: d.name
+				rtype: rtype
+				rclass: rclass
+				ttl: ttl
+				data: rdata
+			}
+			if sec == 0 {
+				answers.Push(rec)
+			} else if sec == 1 {
+				authorities.Push(rec)
+			} else {
+				additionals.Push(rec)
+			}
+			ri += 1
+		}
+		sec += 1
+	}
+
+	.Ok(DnsMessage{
+		txid: txid
+		qr: flags & 0x8000u16 != 0u16
+		opcode: (flags >> 11u16 & 0x0Fu16) as U8
+		aa: flags & 0x0400u16 != 0u16
+		tc: flags & 0x0200u16 != 0u16
+		rd: flags & 0x0100u16 != 0u16
+		ra: flags & 0x0080u16 != 0u16
+		z: (flags >> 4u16 & 0x07u16) as U8
+		rcode: (flags & 0x0Fu16) as U8
+		questions: questions
+		answers: answers
+		authorities: authorities
+		additionals: additionals
+	})
+}
+
+/// Validates anti-spoofing invariants on a DNS response message:
+/// `QR == 1`, `txid` matches the query transaction ID, and the single echoed `Question` matches exactly.
+pub fun ValidateResponse(resp: DnsMessage, expectedTxid: U16, expectedQuestion: DnsQuestion) -> Unit ! DnsError {
+	if !resp.qr {
+		return .Err(ErrInvalidPacket("spoofed or unexpected query packet: expected QR=1"))
+	}
+	if resp.txid != expectedTxid {
+		return .Err(ErrTxidMismatch("response txid " + (resp.txid as I64).ToString() + " does not match expected " + (expectedTxid as I64).ToString()))
+	}
+	if resp.questions.Len() != 1 {
+		return .Err(ErrInvalidPacket("response must echo exactly 1 question"))
+	}
+	if !resp.questions[0].Matches(expectedQuestion) {
+		return .Err(ErrInvalidPacket("response question does not match query"))
+	}
+	.Ok(.())
+}

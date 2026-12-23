@@ -1,0 +1,324 @@
+//! Pure Sans-IO RFC 1035 DNS wire codec with strict compression pointer loop detection.
+
+/// Maximum byte length of a single DNS label (RFC 1035 §2.3.4).
+pub const MAX_DNS_LABEL_LEN: I64 = 63
+
+/// Maximum wire length of a DNS domain name including length octets and root terminator (RFC 1035 §2.3.4).
+pub const MAX_DNS_NAME_WIRE_LEN: I64 = 255
+
+/// DNS header size in bytes (RFC 1035 §4.1.1).
+pub const DNS_HEADER_LEN: I64 = 12
+
+fun ReadU16Be(data: Slice[U8], off: I64) -> U16 {
+	data[off] as U16 << 8u16 | data[off + 1] as U16
+}
+
+fun ReadU32Be(data: Slice[U8], off: I64) -> U32 {
+	data[off] as U32 << 24u32 | data[off + 1] as U32 << 16u32 | data[off + 2] as U32 << 8u32 | data[off + 3] as U32
+}
+
+fun PushU16Be(out: List[U8], v: U16) {
+	out.Push((v >> 8u16 & 0xFFu16) as U8)
+	out.Push((v & 0xFFu16) as U8)
+}
+
+fun PushU32Be(out: List[U8], v: U32) {
+	out.Push((v >> 24u32 & 0xFFu32) as U8)
+	out.Push((v >> 16u32 & 0xFFu32) as U8)
+	out.Push((v >> 8u32 & 0xFFu32) as U8)
+	out.Push((v & 0xFFu32) as U8)
+}
+
+fun SetU16Be(out: List[U8], off: I64, v: U16) {
+	out.Set(off, (v >> 8u16 & 0xFFu16) as U8)
+	out.Set(off + 1, (v & 0xFFu16) as U8)
+}
+
+/// Encodes a domain name in uncompressed RFC 1035 label format, enforcing label `<= 63 B` and wire name `<= 255 B`.
+pub fun EncodeName(name: String, out: List[U8]) -> Unit ! DnsError {
+	let raw = name.Bytes()
+	var end = raw.Len()
+	if end == 0 {
+		out.Push(0u8)
+		return .Ok(.())
+	}
+	// Allow a single trailing dot for FQDN syntax (e.g. "example.com." or ".").
+	if raw[end - 1] == b'.' {
+		end -= 1
+	}
+	if end == 0 {
+		out.Push(0u8)
+		return .Ok(.())
+	}
+	// Wire length = label bytes + 1 leading length octet + 1 root terminator.
+	if end + 2 > MAX_DNS_NAME_WIRE_LEN {
+		return .Err(ErrLimitExceeded("domain name exceeds 255 wire bytes"))
+	}
+	var pos: I64 = 0
+	var wireBytes: I64 = 0
+	for pos < end {
+		let labelStart = pos
+		for pos < end && raw[pos] != b'.' {
+			let ch = raw[pos]
+			if ch == 0u8 || ch < 0x20u8 || ch == 0x7Fu8 {
+				return .Err(ErrInvalidPacket("domain name contains control or null byte"))
+			}
+			pos += 1
+		}
+		let labelLen = pos - labelStart
+		if labelLen == 0 {
+			return .Err(ErrInvalidPacket("domain name contains empty label"))
+		}
+		if labelLen > MAX_DNS_LABEL_LEN {
+			return .Err(ErrLimitExceeded("domain label exceeds 63 bytes"))
+		}
+		wireBytes += 1 + labelLen
+		if wireBytes + 1 > MAX_DNS_NAME_WIRE_LEN {
+			return .Err(ErrLimitExceeded("domain name exceeds 255 wire bytes"))
+		}
+		out.Push(labelLen as U8)
+		out.AppendSlice(raw[labelStart..pos])
+		if pos < end && raw[pos] == b'.' {
+			pos += 1
+			if pos == end {
+				return .Err(ErrInvalidPacket("domain name contains trailing empty label"))
+			}
+		}
+	}
+	out.Push(0u8)
+	.Ok(.())
+}
+
+/// Encodes a standard RFC 1035 recursion-desired query (`RD=1`, `QDCOUNT=1`, `QCLASS=IN`).
+pub fun EncodeQuery(txid: U16, name: String, qtype: RecordType) -> List[U8] ! DnsError {
+	EncodeQueryWithEdns(txid, name, qtype, 0)
+}
+
+/// Encodes an RFC 1035 query, optionally appending an RFC 6891 EDNS0 `OPT` record when `ednsUdpSize > 512`.
+pub fun EncodeQueryWithEdns(txid: U16, name: String, qtype: RecordType, ednsUdpSize: I64) -> List[U8] ! DnsError {
+	if ednsUdpSize < 0 || ednsUdpSize > 65535 {
+		return .Err(ErrLimitExceeded("ednsUdpSize must be in 0..=65535"))
+	}
+	let addOpt = ednsUdpSize > 512
+	let out = List[U8].WithCapacity(64)
+	PushU16Be(out, txid)
+	// Flags: RD=1 (0x0100)
+	PushU16Be(out, 0x0100u16)
+	PushU16Be(out, 1u16) // QDCOUNT
+	PushU16Be(out, 0u16) // ANCOUNT
+	PushU16Be(out, 0u16) // NSCOUNT
+	PushU16Be(out, if addOpt { 1u16 } else { 0u16 }) // ARCOUNT
+	try EncodeName(name, out)
+	PushU16Be(out, qtype.Code())
+	PushU16Be(out, DNS_CLASS_IN)
+	if addOpt {
+		out.Push(0u8) // root owner name
+		PushU16Be(out, RecordType.OPT.Code())
+		PushU16Be(out, ednsUdpSize as U16)
+		PushU32Be(out, 0u32) // extRcode=0, version=0, flags=0
+		PushU16Be(out, 0u16) // RDLENGTH=0
+	}
+	.Ok(out)
+}
+
+fun EncodeRecord(rr: DnsRecord, out: List[U8]) -> Unit ! DnsError {
+	try EncodeName(rr.name, out)
+	PushU16Be(out, rr.rtype.Code())
+	match rr.data {
+		.OPT(opt) => {
+			PushU16Be(out, opt.udpPayloadSize)
+			let ttl = opt.extRcode as U32 << 24u32 | opt.version as U32 << 16u32 | opt.flags as U32
+			PushU32Be(out, ttl)
+			if opt.options.Len() > 65535 {
+				return .Err(ErrLimitExceeded("OPT RDATA exceeds 65535 bytes"))
+			}
+			PushU16Be(out, opt.options.Len() as U16)
+			out.AppendSlice(opt.options.AsSlice())
+		}
+		.A(v4) => {
+			PushU16Be(out, rr.rclass)
+			PushU32Be(out, rr.ttl)
+			PushU16Be(out, 4u16)
+			let octs = v4
+			out.AppendSlice(octs.AsSlice())
+		}
+		.AAAA(v6) => {
+			PushU16Be(out, rr.rclass)
+			PushU32Be(out, rr.ttl)
+			PushU16Be(out, 16u16)
+			let octs = v6
+			out.AppendSlice(octs.AsSlice())
+		}
+		.CNAME(target) => {
+			try EncodeNameRdata(rr.rclass, rr.ttl, target, out)
+		}
+		.NS(target) => {
+			try EncodeNameRdata(rr.rclass, rr.ttl, target, out)
+		}
+		.PTR(target) => {
+			try EncodeNameRdata(rr.rclass, rr.ttl, target, out)
+		}
+		.MX(mx) => {
+			PushU16Be(out, rr.rclass)
+			PushU32Be(out, rr.ttl)
+			let rdLenPos = out.Len()
+			PushU16Be(out, 0u16)
+			let start = out.Len()
+			PushU16Be(out, mx.preference)
+			try EncodeName(mx.exchange, out)
+			let rdLen = out.Len() - start
+			if rdLen > 65535 {
+				return .Err(ErrLimitExceeded("MX RDATA exceeds 65535 bytes"))
+			}
+			SetU16Be(out, rdLenPos, rdLen as U16)
+		}
+		.TXT(parts) => {
+			PushU16Be(out, rr.rclass)
+			PushU32Be(out, rr.ttl)
+			let rdLenPos = out.Len()
+			PushU16Be(out, 0u16)
+			let start = out.Len()
+			for part in parts {
+				let bs = part.Bytes()
+				if bs.Len() > 255 {
+					return .Err(ErrLimitExceeded("TXT character-string exceeds 255 bytes"))
+				}
+				out.Push(bs.Len() as U8)
+				out.AppendSlice(bs)
+			}
+			let rdLen = out.Len() - start
+			if rdLen > 65535 {
+				return .Err(ErrLimitExceeded("TXT RDATA exceeds 65535 bytes"))
+			}
+			SetU16Be(out, rdLenPos, rdLen as U16)
+		}
+		.SRV(srv) => {
+			PushU16Be(out, rr.rclass)
+			PushU32Be(out, rr.ttl)
+			let rdLenPos = out.Len()
+			PushU16Be(out, 0u16)
+			let start = out.Len()
+			PushU16Be(out, srv.priority)
+			PushU16Be(out, srv.weight)
+			PushU16Be(out, srv.port)
+			try EncodeName(srv.target, out)
+			let rdLen = out.Len() - start
+			if rdLen > 65535 {
+				return .Err(ErrLimitExceeded("SRV RDATA exceeds 65535 bytes"))
+			}
+			SetU16Be(out, rdLenPos, rdLen as U16)
+		}
+		.Raw(raw) => {
+			PushU16Be(out, rr.rclass)
+			PushU32Be(out, rr.ttl)
+			if raw.Len() > 65535 {
+				return .Err(ErrLimitExceeded("raw RDATA exceeds 65535 bytes"))
+			}
+			PushU16Be(out, raw.Len() as U16)
+			out.AppendSlice(raw.AsSlice())
+		}
+	}
+	.Ok(.())
+}
+
+fun EncodeNameRdata(rclass: U16, ttl: U32, target: String, out: List[U8]) -> Unit ! DnsError {
+	PushU16Be(out, rclass)
+	PushU32Be(out, ttl)
+	let rdLenPos = out.Len()
+	PushU16Be(out, 0u16)
+	let start = out.Len()
+	try EncodeName(target, out)
+	let rdLen = out.Len() - start
+	if rdLen > 65535 {
+		return .Err(ErrLimitExceeded("domain RDATA exceeds 65535 bytes"))
+	}
+	SetU16Be(out, rdLenPos, rdLen as U16)
+	.Ok(.())
+}
+
+/// Encodes a full `DnsMessage` (queries or responses) in uncompressed wire format.
+pub fun EncodeMessage(msg: DnsMessage) -> List[U8] ! DnsError {
+	EncodeMessageWithLimits(msg, DnsLimits.Default())
+}
+
+/// Encodes a full `DnsMessage` enforcing `limits`.
+pub fun EncodeMessageWithLimits(msg: DnsMessage, limits: DnsLimits) -> List[U8] ! DnsError {
+	try limits.Validate()
+	let total = msg.questions.Len() + msg.answers.Len() + msg.authorities.Len() + msg.additionals.Len()
+	if total > limits.maxRecords {
+		return .Err(ErrLimitExceeded("record count exceeds maxRecords"))
+	}
+	if msg.questions.Len() > 65535 || msg.answers.Len() > 65535 || msg.authorities.Len() > 65535 || msg.additionals.Len() > 65535 {
+		return .Err(ErrLimitExceeded("section count exceeds 65535"))
+	}
+	let out = List[U8].WithCapacity(128)
+	PushU16Be(out, msg.txid)
+	var flags: U16 = 0u16
+	if msg.qr {
+		flags = flags | 0x8000u16
+	}
+	flags = flags | (msg.opcode as U16 & 0x0Fu16) << 11u16
+	if msg.aa {
+		flags = flags | 0x0400u16
+	}
+	if msg.tc {
+		flags = flags | 0x0200u16
+	}
+	if msg.rd {
+		flags = flags | 0x0100u16
+	}
+	if msg.ra {
+		flags = flags | 0x0080u16
+	}
+	flags = flags | (msg.z as U16 & 0x07u16) << 4u16
+	flags = flags | msg.rcode as U16 & 0x0Fu16
+	PushU16Be(out, flags)
+	PushU16Be(out, msg.questions.Len() as U16)
+	PushU16Be(out, msg.answers.Len() as U16)
+	PushU16Be(out, msg.authorities.Len() as U16)
+	PushU16Be(out, msg.additionals.Len() as U16)
+	for q in msg.questions {
+		try EncodeName(q.name, out)
+		PushU16Be(out, q.qtype.Code())
+		PushU16Be(out, q.qclass)
+	}
+	for rr in msg.answers {
+		try EncodeRecord(rr, out)
+	}
+	for rr in msg.authorities {
+		try EncodeRecord(rr, out)
+	}
+	for rr in msg.additionals {
+		try EncodeRecord(rr, out)
+	}
+	if out.Len() > limits.maxPacketBytes {
+		return .Err(ErrLimitExceeded("encoded DNS packet exceeds maxPacketBytes"))
+	}
+	.Ok(out)
+}
+
+/// Prepends the RFC 1035 §4.2.2 2-byte big-endian TCP/DoT length prefix to a DNS wire message.
+pub fun FrameTcpMessage(msg: Slice[U8]) -> List[U8] ! DnsError {
+	if msg.Len() == 0 {
+		return .Err(ErrInvalidPacket("TCP DNS message must not be empty"))
+	}
+	if msg.Len() > 65535 {
+		return .Err(ErrLimitExceeded("TCP DNS message exceeds 65535 bytes"))
+	}
+	let framed = List[U8].WithCapacity(msg.Len() + 2)
+	PushU16Be(framed, msg.Len() as U16)
+	framed.AppendSlice(msg)
+	.Ok(framed)
+}
+
+/// Reads the RFC 1035 §4.2.2 2-byte big-endian TCP/DoT length prefix.
+pub fun DecodeTcpLength(header: Slice[U8]) -> I64 ! DnsError {
+	if header.Len() < 2 {
+		return .Err(ErrTruncated("TCP DNS length prefix truncated"))
+	}
+	let n = ReadU16Be(header, 0) as I64
+	if n == 0 {
+		return .Err(ErrInvalidPacket("TCP DNS length prefix must be positive"))
+	}
+	.Ok(n)
+}

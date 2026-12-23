@@ -1,0 +1,499 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
+
+import std.io
+import std.net
+import std.strings
+import std.testing
+import std.time
+import tls
+
+fun MakeAResponse(txid: U16, qname: String, tc: Bool, a: U8, b: U8, c: U8, d: U8) -> List[U8] {
+	var ip = Array[U8, 4].Zero()
+	ip[0] = a
+	ip[1] = b
+	ip[2] = c
+	ip[3] = d
+	let msg = DnsMessage{
+		txid: txid
+		qr: true
+		opcode: 0u8
+		aa: true
+		tc: tc
+		rd: true
+		ra: true
+		z: 0u8
+		rcode: 0u8
+		questions: [DnsQuestion.New(qname, .A)]
+		answers: if tc { [] } else { [DnsRecord{
+			name: qname
+			rtype: .A
+			rclass: DNS_CLASS_IN
+			ttl: 120u32
+			data: .A(ip)
+		}] }
+		authorities: []
+		additionals: []
+	}
+	match EncodeMessage(msg) {
+		.Ok(w) => w
+		.Err(e) => panic ("MakeAResponse failed: " + e.ToString())
+	}
+}
+
+fun ReadTcpQuery(var tcp: net.TcpStream) -> DnsMessage {
+	let lenBuf = List[U8].WithCapacity(2)
+	for lenBuf.Len() < 2 {
+		let chunk = List[U8].WithCapacity(2)
+		match tcp.Read(chunk, 2 - lenBuf.Len()) {
+			.Ok(n) => {
+				if n == 0 {
+					panic "mock tcp server EOF reading length"
+				}
+				lenBuf.AppendSlice(chunk.AsSlice())
+			}
+			.Err(e) => panic ("mock tcp server read len: " + e.ToString())
+		}
+	}
+	let msgLen = match DecodeTcpLength(lenBuf.AsSlice()) {
+		.Ok(n) => n
+		.Err(e) => panic ("mock tcp server bad len: " + e.ToString())
+	}
+	let body = List[U8].WithCapacity(msgLen)
+	for body.Len() < msgLen {
+		let chunk = List[U8].WithCapacity(msgLen)
+		match tcp.Read(chunk, msgLen - body.Len()) {
+			.Ok(n) => {
+				if n == 0 {
+					panic "mock tcp server EOF reading body"
+				}
+				body.AppendSlice(chunk.AsSlice())
+			}
+			.Err(e) => panic ("mock tcp server read body: " + e.ToString())
+		}
+	}
+	match DecodeMessage(body.AsSlice()) {
+		.Ok(m) => m
+		.Err(e) => panic ("mock tcp server decode: " + e.ToString())
+	}
+}
+
+fun TrustedClientConfigFor(certDer: List[U8]) -> tls.TlsClientConfig {
+	var cfg = tls.TlsClientConfig.Default()
+	let pem = tls.EncodePemBlock("CERTIFICATE", certDer)
+	match cfg.AddRootCaPem(pem) {
+		.Ok(_) => cfg
+		.Err(e) => panic ("AddRootCaPem failed: " + e)
+	}
+}
+
+@Test
+fun TestLoopbackUdpEdnsAndAntiSpoof(t: ^testing.Test) {
+	// Loopback UDP mock server on ephemeral port :0 with >= 50ms Winsock-safe timeouts (C8).
+	var srv = match net.UdpSocket.Bind(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("udp bind failed: " + e.ToString())
+			return
+		}
+	}
+	let port = srv.Port()
+	let addr = "127.0.0.1:" + (port as I64).ToString()
+
+	let task = spawn {
+		var u = srv
+		u.SetReadTimeout(time.Duration.FromMillis(2000))
+		u.SetWriteTimeout(time.Duration.FromMillis(2000))
+		var sawEdns = false
+		var handled: I64 = 0
+		let reqBuf = List[U8].WithCapacity(4096)
+		// Request 1: normal A query with EDNS0 OPT RR.
+		reqBuf.Clear()
+		match u.RecvFrom(reqBuf, 4096) {
+			.Ok(meta) => {
+				match DecodeMessage(reqBuf.AsSlice()) {
+					.Ok(q) => {
+						match q.EdnsUdpSize() {
+							.Some(sz) => {
+								if sz == 4096u16 {
+									sawEdns = true
+								}
+							}
+							.None => {}
+						}
+						let resp = MakeAResponse(q.txid, q.questions[0].name, false, 127u8, 0u8, 0u8, 9u8)
+						_ = u.SendTo(resp.AsSlice(), meta.from)
+						handled += 1
+					}
+					.Err(_) => {}
+				}
+			}
+			.Err(_) => {}
+		}
+		// Request 2: respond with mismatched txid to test anti-spoofing rejection.
+		reqBuf.Clear()
+		match u.RecvFrom(reqBuf, 4096) {
+			.Ok(meta) => {
+				match DecodeMessage(reqBuf.AsSlice()) {
+					.Ok(q) => {
+						let badTxid = q.txid ^ 0x00FFu16
+						let spoof = MakeAResponse(badTxid, q.questions[0].name, false, 6u8, 6u8, 6u8, 6u8)
+						_ = u.SendTo(spoof.AsSlice(), meta.from)
+						handled += 1
+					}
+					.Err(_) => {}
+				}
+			}
+			.Err(_) => {}
+		}
+		u.Close()
+		sawEdns && handled == 2
+	}
+
+	let client = DnsClient.NewWithOptions(DnsClientOptions{ timeoutMs: 1000; maxRetries: 0; ednsUdpSize: 4096 })
+	match client.QueryUdp(addr, "api.local", .A) {
+		.Ok(resp) => {
+			t.Equal(resp.answers.Len(), 1)
+			match resp.answers[0].FormatIp() {
+				.Some(ip) => t.Equal(ip, "127.0.0.9")
+				.None => t.Fail("expected IPv4 answer")
+			}
+		}
+		.Err(e) => t.Fail("QueryUdp failed: " + e.ToString())
+	}
+	match client.QueryUdp(addr, "api.local", .A) {
+		.Ok(_) => t.Fail("spoofed txid must be rejected")
+		.Err(e) => t.Assert(e.Kind() == .TxidMismatch, "expected TxidMismatch, got " + e.Kind().ToString())
+	}
+	t.Assert(task.Join(), "mock UDP server should observe EDNS0 4096 and handle 2 queries")
+}
+
+@Test
+fun TestLoopbackUdpTruncatedTcpFallback(t: ^testing.Test) {
+	var udpSrv = match net.UdpSocket.Bind(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("udp bind failed: " + e.ToString())
+			return
+		}
+	}
+	let port = udpSrv.Port()
+	var tcpSrv = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), port)) {
+		.Ok(l) => l
+		.Err(e) => {
+			udpSrv.Close()
+			t.Fail("tcp listen failed: " + e.ToString())
+			return
+		}
+	}
+	let serverAddr = "127.0.0.1:" + (port as I64).ToString()
+
+	let task = spawn {
+		var u = udpSrv
+		var l = tcpSrv
+		u.SetReadTimeout(time.Duration.FromMillis(2000))
+		let reqBuf = List[U8].WithCapacity(4096)
+		var ok = false
+		reqBuf.Clear()
+		match u.RecvFrom(reqBuf, 4096) {
+			.Ok(meta) => {
+				match DecodeMessage(reqBuf.AsSlice()) {
+					.Ok(q) => {
+						// Reply with TC=1 so client must automatically fall back to TCP.
+						let tcResp = MakeAResponse(q.txid, q.questions[0].name, true, 0u8, 0u8, 0u8, 0u8)
+						_ = u.SendTo(tcResp.AsSlice(), meta.from)
+						match l.Accept() {
+							.Ok(conn) => {
+								var c = conn
+								c.SetReadTimeout(time.Duration.FromMillis(2000))
+								c.SetWriteTimeout(time.Duration.FromMillis(2000))
+								let tq = ReadTcpQuery(var c)
+								let fullResp = MakeAResponse(tq.txid, tq.questions[0].name, false, 10u8, 20u8, 30u8, 40u8)
+								match FrameTcpMessage(fullResp.AsSlice()) {
+									.Ok(framed) => {
+										_ = io.WriteAll[net.TcpStream](var c, framed.AsSlice())
+										ok = true
+									}
+									.Err(_) => {}
+								}
+								c.Close()
+							}
+							.Err(_) => {}
+						}
+					}
+					.Err(_) => {}
+				}
+			}
+			.Err(_) => {}
+		}
+		u.Close()
+		l.Close()
+		ok
+	}
+
+	let client = DnsClient.NewWithOptions(DnsClientOptions{ timeoutMs: 1000; maxRetries: 0; ednsUdpSize: 4096 })
+	match client.QueryUdp(serverAddr, "big.example.local", .A) {
+		.Ok(resp) => {
+			t.Assert(!resp.tc, "TCP fallback response should not be truncated")
+			t.Equal(resp.answers.Len(), 1)
+			match resp.answers[0].FormatIp() {
+				.Some(ip) => t.Equal(ip, "10.20.30.40")
+				.None => t.Fail("expected IPv4 answer from TCP fallback")
+			}
+		}
+		.Err(e) => t.Fail("QueryUdp TC=1->TCP fallback failed: " + e.ToString())
+	}
+	t.Assert(task.Join(), "TC=1 -> TCP fallback mock server did not complete")
+}
+
+@Test
+fun TestLoopbackDotTls13AndBadCertRejected(t: ^testing.Test) {
+	var srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("SelfSignedEd25519 failed: " + e)
+			return
+		}
+	}
+	srvCfg.readTimeoutMs = 2000
+	srvCfg.writeTimeoutMs = 2000
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("dot listen failed: " + e.ToString())
+			return
+		}
+	}
+	let port = listener.Port()
+	let serverAddr = "127.0.0.1:" + (port as I64).ToString()
+	let certDer = srvCfg.certChainDer[0]
+
+	let task = spawn {
+		var l = listener
+		var okCount: I64 = 0
+		var connIdx: I64 = 0
+		for connIdx < 2 {
+			match l.Accept() {
+				.Ok(tcp) => {
+					match tls.TlsServer.Accept(tcp, srvCfg) {
+						.Ok(stream) => {
+							var s = stream
+							let lenBuf = List[U8].WithCapacity(2)
+							var alive = true
+							for lenBuf.Len() < 2 && alive {
+								match s.Read(2 - lenBuf.Len()) {
+									.Ok(ch) => {
+										if ch.Len() == 0 {
+											alive = false
+										} else {
+											lenBuf.AppendSlice(ch.AsSlice())
+										}
+									}
+									.Err(_) => {
+										alive = false
+									}
+								}
+							}
+							if alive {
+								match DecodeTcpLength(lenBuf.AsSlice()) {
+									.Ok(msgLen) => {
+										let body = List[U8].WithCapacity(msgLen)
+										for body.Len() < msgLen && alive {
+											match s.Read(msgLen - body.Len()) {
+												.Ok(ch) => {
+													if ch.Len() == 0 {
+														alive = false
+													} else {
+														body.AppendSlice(ch.AsSlice())
+													}
+												}
+												.Err(_) => {
+													alive = false
+												}
+											}
+										}
+										if alive {
+											match DecodeMessage(body.AsSlice()) {
+												.Ok(q) => {
+													let resp = MakeAResponse(q.txid, q.questions[0].name, false, 198u8, 51u8, 100u8, 7u8)
+													match FrameTcpMessage(resp.AsSlice()) {
+														.Ok(framed) => {
+															_ = s.WriteAll(framed)
+															okCount += 1
+														}
+														.Err(_) => {}
+													}
+												}
+												.Err(_) => {}
+											}
+										}
+									}
+									.Err(_) => {}
+								}
+							}
+							s.Close()
+						}
+						.Err(_) => {
+							// Expected for bad-cert client aborting handshake.
+							okCount += 1
+						}
+					}
+				}
+				.Err(_) => {}
+			}
+			connIdx += 1
+		}
+		l.Close()
+		okCount >= 1
+	}
+
+	// 1. Trusted root CA -> succeeds.
+	let goodClient = DnsClient.NewWithTls(DnsClientOptions{ timeoutMs: 2000; maxRetries: 0; ednsUdpSize: 4096 }, TrustedClientConfigFor(certDer))
+	match goodClient.QueryDot(serverAddr, "dot.local", .A) {
+		.Ok(resp) => {
+			t.Equal(resp.answers.Len(), 1)
+			match resp.answers[0].FormatIp() {
+				.Some(ip) => t.Equal(ip, "198.51.100.7")
+				.None => t.Fail("expected IPv4 answer from DoT")
+			}
+		}
+		.Err(e) => t.Fail("QueryDot with trusted CA failed: " + e.ToString())
+	}
+
+	// 2. Default untrusted TLS config -> MUST fail with .Tls (strict cert verification by default).
+	let strictClient = DnsClient.NewWithOptions(DnsClientOptions{ timeoutMs: 2000; maxRetries: 0; ednsUdpSize: 4096 })
+	match strictClient.QueryDot(serverAddr, "dot.local", .A) {
+		.Ok(_) => t.Fail("QueryDot must reject untrusted self-signed certificate")
+		.Err(e) => t.Assert(e.Kind() == .Tls, "expected Tls error for bad cert, got " + e.Kind().ToString())
+	}
+	t.Assert(task.Join(), "mock DoT server did not finish cleanly")
+}
+
+@Test
+fun TestLoopbackDohHttpsPostAndSchemeCheck(t: ^testing.Test) {
+	// Plaintext http:// must always be rejected.
+	let plainClient = DnsClient.New()
+	match plainClient.QueryDoh("http://127.0.0.1:8080/dns-query", "example.com", .A) {
+		.Ok(_) => t.Fail("DoH must reject plaintext http://")
+		.Err(e) => t.Assert(e.Kind() == .Tls, "expected Tls error for http://")
+	}
+
+	var srvCfg = match tls.TlsServerConfig.SelfSignedEd25519("localhost", ["localhost"], ["127.0.0.1"]) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("SelfSignedEd25519 failed: " + e)
+			return
+		}
+	}
+	srvCfg.alpnProtocols = ["http/1.1"]
+	srvCfg.readTimeoutMs = 2000
+	srvCfg.writeTimeoutMs = 2000
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("doh listen failed: " + e.ToString())
+			return
+		}
+	}
+	let port = listener.Port()
+	let url = "https://127.0.0.1:" + (port as I64).ToString() + "/dns-query"
+	let certDer = srvCfg.certChainDer[0]
+
+	let task = spawn {
+		var l = listener
+		var ok = false
+		var connIdx: I64 = 0
+		for connIdx < 2 {
+			match l.Accept() {
+				.Ok(tcp) => {
+					match tls.TlsServer.Accept(tcp, srvCfg) {
+						.Ok(stream) => {
+							var s = stream
+							let raw = List[U8].WithCapacity(2048)
+							var hdrEnd: I64 = -1
+							var contentLen: I64 = 0
+							var alive = true
+							for alive {
+								match s.Read(2048) {
+									.Ok(chunk) => {
+										if chunk.Len() == 0 {
+											alive = false
+										} else {
+											raw.AppendSlice(chunk.AsSlice())
+											if hdrEnd < 0 {
+												var i: I64 = 0
+												for i + 3 < raw.Len() {
+													if raw[i] == b'\r' && raw[i + 1] == b'\n' && raw[i + 2] == b'\r' && raw[i + 3] == b'\n' {
+														hdrEnd = i + 4
+														break
+													}
+													i += 1
+												}
+												if hdrEnd > 0 {
+													let hdrStr = String.FromBytes(raw.AsSlice()[0..hdrEnd])
+													for line in hdrStr.Split("\r\n") {
+														if line.ToAsciiLower().StartsWith("content-length:") {
+															let v = String.FromBytes(line.Bytes()[15..line.Len()])
+															match I64.Parse(v.Trim()) {
+																.Some(n) => {
+																	contentLen = n
+																}
+																.None => {}
+															}
+														}
+													}
+												}
+											}
+											if hdrEnd > 0 && raw.Len() - hdrEnd >= contentLen { break }
+										}
+									}
+									.Err(_) => {
+										alive = false
+									}
+								}
+							}
+							if hdrEnd > 0 && raw.Len() - hdrEnd >= contentLen && contentLen > 0 {
+								match DecodeMessage(raw.AsSlice()[hdrEnd..hdrEnd + contentLen]) {
+									.Ok(q) => {
+										let respBody = MakeAResponse(q.txid, q.questions[0].name, false, 203u8, 0u8, 113u8, 53u8)
+										let head = "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: " + respBody.Len().ToString() + "\r\nConnection: close\r\n\r\n"
+										let out = List[U8].WithCapacity(head.Len() + respBody.Len())
+										out.AppendSlice(head.Bytes())
+										out.AppendSlice(respBody.AsSlice())
+										_ = s.WriteAll(out)
+										ok = true
+									}
+									.Err(_) => {}
+								}
+							}
+							s.Close()
+						}
+						.Err(_) => {}
+					}
+				}
+				.Err(_) => {}
+			}
+			connIdx += 1
+		}
+		l.Close()
+		ok
+	}
+
+	let client = DnsClient.NewWithTls(DnsClientOptions{ timeoutMs: 2000; maxRetries: 0; ednsUdpSize: 4096 }, TrustedClientConfigFor(certDer))
+	match client.QueryDoh(url, "doh.local", .A) {
+		.Ok(resp) => {
+			t.Equal(resp.answers.Len(), 1)
+			match resp.answers[0].FormatIp() {
+				.Some(ip) => t.Equal(ip, "203.0.113.53")
+				.None => t.Fail("expected IPv4 answer from DoH")
+			}
+		}
+		.Err(e) => t.Fail("QueryDoh failed: " + e.ToString())
+	}
+
+	let strictClient = DnsClient.NewWithOptions(DnsClientOptions{ timeoutMs: 2000; maxRetries: 0; ednsUdpSize: 4096 })
+	match strictClient.QueryDoh(url, "doh.local", .A) {
+		.Ok(_) => t.Fail("QueryDoh must reject untrusted self-signed certificate")
+		.Err(e) => t.Assert(e.Kind() == .Tls, "expected Tls error for bad cert, got " + e.Kind().ToString())
+	}
+	t.Assert(task.Join(), "mock DoH server did not finish cleanly")
+}

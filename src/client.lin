@@ -1,0 +1,417 @@
+//! Target-gated (`BuildTarget.HAS_NET`) DNS client supporting UDP (EDNS0 + TC=1 TCP fallback),
+//! DNS-over-TCP (RFC 1035 §4.2.2), DNS-over-TLS (RFC 7858), and DNS-over-HTTPS (RFC 8484).
+
+@file:When(BuildTarget.HAS_NET)
+
+import std.io
+import std.net
+import std.rand
+import std.strings
+import std.time
+import tls
+
+/// Default UDP receive buffer size (4096 bytes) for EDNS0 responses.
+pub const DEFAULT_UDP_RECV_BUF: I64 = 4096
+
+/// Configuration options for `DnsClient`.
+pub struct DnsClientOptions {
+	pub timeoutMs: I64 = 5000
+	pub maxRetries: I64 = 1
+	pub ednsUdpSize: I64 = 4096
+}
+
+def DnsClientOptions {
+	/// Returns default client options (`timeoutMs=5000`, `maxRetries=1`, `ednsUdpSize=4096`).
+	pub fun Default() -> DnsClientOptions {
+		DnsClientOptions{}
+	}
+}
+
+/// DNS client implementing UDP (+ automatic `TC=1` TCP fallback), TCP, DoT, and DoH transports.
+pub struct DnsClient {
+	pub options: DnsClientOptions
+	pub limits: DnsLimits
+	pub tlsConfig: tls.TlsClientConfig
+}
+
+def DnsClient {
+	/// Creates a `DnsClient` with default options and strict TLS certificate/hostname verification.
+	pub fun New() -> DnsClient {
+		DnsClient{
+			options: DnsClientOptions.Default()
+			limits: DnsLimits.Default()
+			tlsConfig: tls.TlsClientConfig.Default()
+		}
+	}
+
+	/// Creates a `DnsClient` with custom `DnsClientOptions` and strict default TLS verification.
+	pub fun NewWithOptions(opts: DnsClientOptions) -> DnsClient {
+		DnsClient{
+			options: opts
+			limits: DnsLimits.Default()
+			tlsConfig: tls.TlsClientConfig.Default()
+		}
+	}
+
+	/// Creates a `DnsClient` with custom `DnsClientOptions` and `tls.TlsClientConfig`.
+	pub fun NewWithTls(opts: DnsClientOptions, tlsCfg: tls.TlsClientConfig) -> DnsClient {
+		DnsClient{ options: opts; limits: DnsLimits.Default(); tlsConfig: tlsCfg }
+	}
+
+	/// Returns a copy of this client configured with the provided `tls.TlsClientConfig`.
+	pub fun WithTlsConfig(self, tlsCfg: tls.TlsClientConfig) -> DnsClient {
+		DnsClient{ options: self.options; limits: self.limits; tlsConfig: tlsCfg }
+	}
+
+	/// Returns a copy of this client configured with the provided `DnsLimits`.
+	pub fun WithLimits(self, limits: DnsLimits) -> DnsClient {
+		DnsClient{ options: self.options; limits: limits; tlsConfig: self.tlsConfig }
+	}
+
+	/// Sends a DNS query over UDP (4096 B default receive buffer, optional EDNS0 OPT RR).
+	/// Automatically falls back to TCP if the validated response has `TC=1`.
+	pub fun QueryUdp(self, server: String, name: String, qtype: RecordType) -> DnsMessage ! DnsError {
+		let txid = try NextTxid()
+		self.QueryUdpWithTxid(server, txid, name, qtype)
+	}
+
+	/// Sends a DNS query over UDP using an explicit transaction ID (useful for deterministic testing).
+	pub fun QueryUdpWithTxid(self, server: String, txid: U16, name: String, qtype: RecordType) -> DnsMessage ! DnsError {
+		try self.limits.Validate()
+		let addr = try ParseServerAddr(server, 53u16)
+		let edns = self.NormalizedEdnsSize()
+		let query = try EncodeQueryWithEdns(txid, name, qtype, edns)
+		let expectedQ = DnsQuestion.New(name, qtype)
+		let recvMax = if edns > DEFAULT_UDP_RECV_BUF { edns } else { DEFAULT_UDP_RECV_BUF }
+		let bindIp = if addr.ip.IsV6() { net.IpAddr.UnspecifiedV6() } else { net.IpAddr.UnspecifiedV4() }
+		var sock = match net.UdpSocket.Bind(net.SocketAddr.New(bindIp, 0u16)) {
+			.Ok(s) => s
+			.Err(e) => return .Err(ErrNetwork("udp bind failed: " + e.ToString()))
+		}
+		defer {
+			sock.Close()
+		}
+		let dur = MsToDuration(self.options.timeoutMs)
+		sock.SetReadTimeout(dur)
+		sock.SetWriteTimeout(dur)
+
+		let retries = if self.options.maxRetries < 0 { 0 } else { self.options.maxRetries }
+		let buf = List[U8].WithCapacity(recvMax)
+		var attempt: I64 = 0
+		for attempt <= retries {
+			match sock.SendTo(query.AsSlice(), addr) {
+				.Ok(_) => {}
+				.Err(e) => return .Err(MapIoError("udp send failed", e))
+			}
+			// Always Clear() reusable List[U8] before std.net v2 append-style RecvFrom (C5).
+			buf.Clear()
+			match sock.RecvFrom(buf, recvMax) {
+				.Ok(meta) => {
+					if !meta.from.Eq(addr) {
+						return .Err(ErrInvalidPacket("UDP response received from unexpected source address"))
+					}
+					let resp = try DecodeMessageWithLimits(buf.AsSlice(), self.limits)
+					try ValidateResponse(resp, txid, expectedQ)
+					if resp.tc {
+						sock.Close()
+						return self.QueryTcp(server, name, qtype)
+					}
+					return .Ok(resp)
+				}
+				.Err(e) => {
+					if IsTimeoutIoError(e) && attempt < retries {
+						attempt += 1
+						continue
+					}
+					return .Err(MapIoError("udp recv failed", e))
+				}
+			}
+		}
+		.Err(ErrTimeout("udp query timed out"))
+	}
+
+	/// Sends a DNS query over TCP using RFC 1035 §4.2.2 2-byte length framing.
+	pub fun QueryTcp(self, server: String, name: String, qtype: RecordType) -> DnsMessage ! DnsError {
+		let txid = try NextTxid()
+		self.QueryTcpWithTxid(server, txid, name, qtype)
+	}
+
+	/// Sends a DNS query over TCP using an explicit transaction ID.
+	pub fun QueryTcpWithTxid(self, server: String, txid: U16, name: String, qtype: RecordType) -> DnsMessage ! DnsError {
+		try self.limits.Validate()
+		let addr = try ParseServerAddr(server, 53u16)
+		let query = try EncodeQuery(txid, name, qtype)
+		let framed = try FrameTcpMessage(query.AsSlice())
+		let expectedQ = DnsQuestion.New(name, qtype)
+		let dur = MsToDuration(self.options.timeoutMs)
+		let connOpts = net.ConnectOptions{ timeout: dur; noDelay: true; keepAlive: false }
+		var tcp = match net.TcpStream.ConnectWith(addr, connOpts) {
+			.Ok(s) => s
+			.Err(e) => return .Err(MapIoError("tcp connect failed", e))
+		}
+		defer {
+			tcp.Close()
+		}
+		tcp.SetReadTimeout(dur)
+		tcp.SetWriteTimeout(dur)
+		match io.WriteAll[net.TcpStream](var tcp, framed.AsSlice()) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(MapIoError("tcp write failed", e))
+		}
+		let lenBuf = try ReadTcpExact(var tcp, 2)
+		let msgLen = try DecodeTcpLength(lenBuf.AsSlice())
+		if msgLen > self.limits.maxPacketBytes {
+			return .Err(ErrLimitExceeded("TCP DNS response exceeds maxPacketBytes"))
+		}
+		let body = try ReadTcpExact(var tcp, msgLen)
+		let resp = try DecodeMessageWithLimits(body.AsSlice(), self.limits)
+		try ValidateResponse(resp, txid, expectedQ)
+		.Ok(resp)
+	}
+
+	/// Sends a DNS query over DNS-over-TLS (RFC 7858, default port 853) with strict certificate/hostname verification by default.
+	pub fun QueryDot(self, server: String, name: String, qtype: RecordType) -> DnsMessage ! DnsError {
+		let txid = try NextTxid()
+		self.QueryDotWithTxid(server, txid, name, qtype)
+	}
+
+	/// Sends a DNS query over DoT using an explicit transaction ID.
+	pub fun QueryDotWithTxid(self, server: String, txid: U16, name: String, qtype: RecordType) -> DnsMessage ! DnsError {
+		try self.limits.Validate()
+		let hp = try ParseHostPort(server, 853)
+		let query = try EncodeQuery(txid, name, qtype)
+		let framed = try FrameTcpMessage(query.AsSlice())
+		let expectedQ = DnsQuestion.New(name, qtype)
+		var cfg = self.tlsConfig
+		if self.options.timeoutMs > 0 {
+			cfg.readTimeoutMs = self.options.timeoutMs
+			cfg.writeTimeoutMs = self.options.timeoutMs
+		}
+		var stream = match tls.TlsClient.Connect(hp.host, hp.port, cfg) {
+			.Ok(s) => s
+			.Err(e) => return .Err(MapTlsError(e))
+		}
+		defer {
+			stream.Close()
+		}
+		match stream.WriteAll(framed) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(MapTlsError(e))
+		}
+		let lenBuf = try ReadTlsExact(var stream, 2)
+		let msgLen = try DecodeTcpLength(lenBuf.AsSlice())
+		if msgLen > self.limits.maxPacketBytes {
+			return .Err(ErrLimitExceeded("DoT DNS response exceeds maxPacketBytes"))
+		}
+		let body = try ReadTlsExact(var stream, msgLen)
+		let resp = try DecodeMessageWithLimits(body.AsSlice(), self.limits)
+		try ValidateResponse(resp, txid, expectedQ)
+		.Ok(resp)
+	}
+
+	/// Sends a DNS query over DNS-over-HTTPS (RFC 8484 POST `application/dns-message`) with strict TLS verification by default.
+	pub fun QueryDoh(self, url: String, name: String, qtype: RecordType) -> DnsMessage ! DnsError {
+		let txid = try NextTxid()
+		self.QueryDohWithTxid(url, txid, name, qtype)
+	}
+
+	/// Sends a DNS query over DoH using an explicit transaction ID.
+	pub fun QueryDohWithTxid(self, url: String, txid: U16, name: String, qtype: RecordType) -> DnsMessage ! DnsError {
+		try self.limits.Validate()
+		if !url.StartsWith("https://") {
+			return .Err(ErrTls("DoH endpoint URL must use https:// scheme"))
+		}
+		let query = try EncodeQuery(txid, name, qtype)
+		let expectedQ = DnsQuestion.New(name, qtype)
+		var cfg = self.tlsConfig
+		if self.options.timeoutMs > 0 {
+			cfg.readTimeoutMs = self.options.timeoutMs
+			cfg.writeTimeoutMs = self.options.timeoutMs
+		}
+		if cfg.alpnProtocols.Len() == 0 {
+			cfg.alpnProtocols = ["http/1.1"]
+		}
+		let headers: Map[String, String] = [:]
+		headers.Set("Content-Type", "application/dns-message")
+		headers.Set("Accept", "application/dns-message")
+		let resp = match tls.HttpsRequestWithLimits("POST", url, headers, query, cfg, 65536, self.limits.maxPacketBytes) {
+			.Ok(r) => r
+			.Err(e) => return .Err(MapTlsError(e))
+		}
+		if resp.statusCode != 200 {
+			return .Err(ErrNetwork("DoH server returned HTTP status " + resp.statusCode.ToString()))
+		}
+		match GetHeaderIgnoreCase(resp.headers, "content-type") {
+			.Some(ct) => {
+				if !ct.ToAsciiLower().StartsWith("application/dns-message") {
+					return .Err(ErrInvalidPacket("DoH unexpected Content-Type: " + ct))
+				}
+			}
+			.None => return .Err(ErrInvalidPacket("DoH response missing Content-Type header"))
+		}
+		let msg = try DecodeMessageWithLimits(resp.body.AsSlice(), self.limits)
+		try ValidateResponse(msg, txid, expectedQ)
+		.Ok(msg)
+	}
+
+	fun NormalizedEdnsSize(self) -> I64 {
+		if self.options.ednsUdpSize <= 0 { return 0 }
+		if self.options.ednsUdpSize < 512 { return 512 }
+		if self.options.ednsUdpSize > 65535 { return 65535 }
+		self.options.ednsUdpSize
+	}
+}
+
+fun NextTxid() -> U16 ! DnsError {
+	match rand.RandomU64() {
+		.Ok(v) => .Ok((v & 0xFFFFu64) as U16)
+		.Err(e) => .Err(ErrNetwork("CSPRNG failed generating DNS txid: " + e.ToString()))
+	}
+}
+
+fun MsToDuration(ms: I64) -> time.Duration {
+	if ms > 0 {
+		time.Duration.FromMillis(ms)
+	} else {
+		time.Duration.Zero()
+	}
+}
+
+fun IsTimeoutIoError(e: io.IoError) -> Bool {
+	match e.kind {
+		.TimedOut => true
+		_ => e.ToString().ToAsciiLower().Contains("timed out")
+	}
+}
+
+fun MapIoError(prefix: String, e: io.IoError) -> DnsError {
+	if IsTimeoutIoError(e) { return ErrTimeout(prefix + ": " + e.ToString()) }
+	ErrNetwork(prefix + ": " + e.ToString())
+}
+
+fun MapTlsError(msg: String) -> DnsError {
+	if msg.ToAsciiLower().Contains("timed out") { return ErrTimeout(msg) }
+	ErrTls(msg)
+}
+
+fun ReadTcpExact(var tcp: net.TcpStream, n: I64) -> List[U8] ! DnsError {
+	let out = List[U8].WithCapacity(n)
+	let chunk = List[U8].WithCapacity(if n > 4096 { 4096 } else { n })
+	for out.Len() < n {
+		let need = n - out.Len()
+		let ask = if need > 4096 { 4096 } else { need }
+		chunk.Clear()
+		match tcp.Read(chunk, ask) {
+			.Ok(got) => {
+				if got == 0 {
+					return .Err(ErrTruncated("unexpected EOF reading TCP DNS message"))
+				}
+				out.AppendSlice(chunk.AsSlice())
+			}
+			.Err(e) => return .Err(MapIoError("tcp read failed", e))
+		}
+	}
+	.Ok(out)
+}
+
+fun ReadTlsExact(var stream: tls.TlsStream, n: I64) -> List[U8] ! DnsError {
+	let out = List[U8].WithCapacity(n)
+	for out.Len() < n {
+		let need = n - out.Len()
+		match stream.Read(need) {
+			.Ok(chunk) => {
+				if chunk.Len() == 0 {
+					return .Err(ErrTruncated("unexpected EOF reading DoT DNS message"))
+				}
+				out.AppendSlice(chunk.AsSlice())
+			}
+			.Err(e) => return .Err(MapTlsError(e))
+		}
+	}
+	.Ok(out)
+}
+
+fun ParsePort(s: String) -> I64 ! DnsError {
+	let trimmed = s.Trim()
+	if trimmed.Len() == 0 { return .Err(ErrInvalidPacket("empty port")) }
+	let p = match I64.Parse(trimmed) {
+		.Some(v) => v
+		.None => return .Err(ErrInvalidPacket("invalid port: " + s))
+	}
+	if p <= 0 || p > 65535 {
+		return .Err(ErrInvalidPacket("port out of range: " + p.ToString()))
+	}
+	.Ok(p)
+}
+
+struct HostPort {
+	host: String
+	port: I64
+}
+
+fun ParseHostPort(server: String, defaultPort: I64) -> HostPort ! DnsError {
+	let s = server.Trim()
+	if s.Len() == 0 { return .Err(ErrInvalidPacket("DNS server address is empty")) }
+	if s.ByteAt(0) == b'[' {
+		var closeIdx: I64 = -1
+		var i: I64 = 1
+		for i < s.Len() {
+			if s.ByteAt(i) == b']' {
+				closeIdx = i
+				break
+			}
+			i += 1
+		}
+		if closeIdx < 0 {
+			return .Err(ErrInvalidPacket("unclosed IPv6 bracket in server address"))
+		}
+		let host = String.FromBytes(s.Bytes()[1..closeIdx])
+		if closeIdx + 1 == s.Len() {
+			return .Ok(HostPort{ host: host; port: defaultPort })
+		}
+		if s.ByteAt(closeIdx + 1) != b':' {
+			return .Err(ErrInvalidPacket("expected ':' after closing bracket in server address"))
+		}
+		let portStr = String.FromBytes(s.Bytes()[closeIdx + 2..s.Len()])
+		let port = try ParsePort(portStr)
+		return .Ok(HostPort{ host: host; port: port })
+	}
+	var colonCount: I64 = 0
+	var lastColon: I64 = -1
+	var i: I64 = 0
+	for i < s.Len() {
+		if s.ByteAt(i) == b':' {
+			colonCount += 1
+			lastColon = i
+		}
+		i += 1
+	}
+	if colonCount == 0 { return .Ok(HostPort{ host: s; port: defaultPort }) }
+	if colonCount > 1 {
+		// Bare IPv6 literal without port.
+		return .Ok(HostPort{ host: s; port: defaultPort })
+	}
+	if lastColon == 0 || lastColon + 1 >= s.Len() {
+		return .Err(ErrInvalidPacket("invalid host:port server address"))
+	}
+	let host = String.FromBytes(s.Bytes()[0..lastColon])
+	let portStr = String.FromBytes(s.Bytes()[lastColon + 1..s.Len()])
+	let port = try ParsePort(portStr)
+	.Ok(HostPort{ host: host; port: port })
+}
+
+fun ParseServerAddr(server: String, defaultPort: U16) -> net.SocketAddr ! DnsError {
+	let hp = try ParseHostPort(server, defaultPort as I64)
+	match net.SocketAddr.FromHostPort(hp.host, hp.port as U16) {
+		.Some(sa) => .Ok(sa)
+		.None => .Err(ErrInvalidPacket("expected IP literal server address, got: " + hp.host))
+	}
+}
+
+fun GetHeaderIgnoreCase(headers: Map[String, String], key: String) -> ?String {
+	let lk = key.ToAsciiLower()
+	for k, v in headers {
+		if k.ToAsciiLower() == lk { return .Some(v) }
+	}
+	.None
+}
