@@ -1,0 +1,81 @@
+# Lin Programming Language — LLM Reference (lin 0.21.0)
+
+> Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
+
+## Syntax & Anti-Hallucination Quick Reference
+- **Declarations**: `fun Name(a: I64, b: String) -> I64 { ... }`, `let x = 1` (immutable), `var y = 2` (mutable), `const N = 10`. Visibility: `pub`, `internal`, or private by default. No `fn`, `mut`, `:=`, or mandatory semicolons.
+- **Methods & Traits**: `def Point { pub fun Len(self) -> F64 { ... }; pub fun Move(var self, dx: F64) { ... } }` and `def Point: ToString { ... }` (use `def`, NOT `impl`).
+- **Types & Generics**: `I8/I16/I32/I64/I128/ISize`, `U8/U16/U32/U64/U128/USize`, `F16/F32/F64`, `Bool`, `Char`, `String`, `Unit` (`F16`/`I128`/`U128` are non-FFI-safe across `@Extern`/`@Export`). Generics use brackets: `List[T]`, `Map[K, V]`, `Set[T]`, `?T` (`Option[T]`), `T ! E` (`Result[T, E]`), `^T` (heap ref), `*T` (unsafe raw ptr).
+- **Literals & Strings**: list `[1, 2]`, map `["k": 1]`, empty map `[:]`, struct `Point{ x: 1; y: 2 }` (separate inline fields with `;` or newlines, NOT `,`), byte literal `b'a'`, string interpolation `"hi ${name}"`, multiline indent-stripped `"""..."""` (content begins on next line), and raw strings `#"no "escape""#` / `#"""..."""#`.
+- **Control Flow**: `if cond { ... } else { ... }`, `if let .Some(v) = opt { ... }`, `for x in xs { ... }`, `for cond { ... }` (NO `while` keyword), `match v { .Ok(x) => x; .Err(e) => ... }`, `defer { ... }`.
+- **Error Handling**: `Result[T, E]` is written `T ! E` with `.Ok(v)` / `.Err(e)`. Propagate errors with prefix `try expr` (NOT postfix `?`). Coalesce `?T` with `opt ?? fallback`.
+- **Concurrency**: `let tk = spawn { ... }; tk.Join()`, `Channel[T].New(cap)` (`ch <- v`, `<-ch`), `Mutex[T].New(init)` (`.With[R]((st) => ...)` / `.Get()` / `.Set(v)`).
+- **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
+- **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
+
+## Module `src` [Requires: `HAS_NET`]
+Target-gated (`BuildTarget.HAS_NET`) DNS client supporting UDP (EDNS0 + TC=1 TCP fallback),
+- `pub const DEFAULT_UDP_RECV_BUF: I64` — Default UDP receive buffer size (4096 bytes) for EDNS0 responses.
+- `pub struct DnsClientOptions { pub timeoutMs: I64 pub maxRetries: I64 pub ednsUdpSize: I64 }` — Configuration options for `DnsClient`.
+- `pub fun DnsClientOptions.Default() -> DnsClientOptions` — Returns default client options (`timeoutMs=5000`, `maxRetries=1`, `ednsUdpSize=4096`).
+- `pub struct DnsClient { pub options: DnsClientOptions pub limits: DnsLimits pub tlsConfig: tls.TlsClientConfig }` — Configuration options for `DnsClient`.
+- `pub fun DnsClient.New() -> DnsClient` — Creates a `DnsClient` with default options and strict TLS certificate/hostname verification.
+- `pub fun DnsClient.NewWithOptions(opts: DnsClientOptions) -> DnsClient` — Creates a `DnsClient` with custom `DnsClientOptions` and strict default TLS verification.
+- `pub fun DnsClient.NewWithTls(opts: DnsClientOptions, tlsCfg: tls.TlsClientConfig) -> DnsClient` — Creates a `DnsClient` with custom `DnsClientOptions` and `tls.TlsClientConfig`.
+- `pub fun DnsClient.WithTlsConfig(self, tlsCfg: tls.TlsClientConfig) -> DnsClient` — Returns a copy of this client configured with the provided `tls.TlsClientConfig`.
+- `pub fun DnsClient.WithLimits(self, limits: DnsLimits) -> DnsClient` — Returns a copy of this client configured with the provided `DnsLimits`.
+- `pub fun DnsClient.QueryUdp(self, server: String, name: String, qtype: RecordType) -> Result[DnsMessage,DnsError]` — Sends a DNS query over UDP (4096 B default receive buffer, optional EDNS0 OPT RR).
+- `pub fun DnsClient.QueryUdpWithTxid(self, server: String, txid: U16, name: String, qtype: RecordType) -> Result[DnsMessage,DnsError]` — Sends a DNS query over UDP using an explicit transaction ID (useful for deterministic testing).
+- `pub fun DnsClient.QueryTcp(self, server: String, name: String, qtype: RecordType) -> Result[DnsMessage,DnsError]` — Sends a DNS query over TCP using RFC 1035 §4.2.2 2-byte length framing.
+- `pub fun DnsClient.QueryTcpWithTxid(self, server: String, txid: U16, name: String, qtype: RecordType) -> Result[DnsMessage,DnsError]` — Sends a DNS query over TCP using an explicit transaction ID.
+- `pub fun DnsClient.QueryDot(self, server: String, name: String, qtype: RecordType) -> Result[DnsMessage,DnsError]` — Sends a DNS query over DNS-over-TLS (RFC 7858, default port 853) with strict certificate/hostname verification by default.
+- `pub fun DnsClient.QueryDotWithTxid(self, server: String, txid: U16, name: String, qtype: RecordType) -> Result[DnsMessage,DnsError]` — Sends a DNS query over DoT using an explicit transaction ID.
+- `pub fun DnsClient.QueryDoh(self, url: String, name: String, qtype: RecordType) -> Result[DnsMessage,DnsError]` — Sends a DNS query over DNS-over-HTTPS (RFC 8484 POST `application/dns-message`) with strict TLS verification by default.
+- `pub fun DnsClient.QueryDohWithTxid(self, url: String, txid: U16, name: String, qtype: RecordType) -> Result[DnsMessage,DnsError]` — Sends a DNS query over DoH using an explicit transaction ID.
+- `pub const MAX_DNS_LABEL_LEN: I64` — Maximum byte length of a single DNS label (RFC 1035 §2.3.4).
+- `pub const MAX_DNS_NAME_WIRE_LEN: I64` — Maximum wire length of a DNS domain name including length octets and root terminator (RFC 1035 §2.3.4).
+- `pub const DNS_HEADER_LEN: I64` — DNS header size in bytes (RFC 1035 §4.1.1).
+- `pub fun EncodeName(name: String, out: List[U8]) -> Result[Unit,DnsError]` — Encodes a domain name in uncompressed RFC 1035 label format, enforcing label `<= 63 B` and wire name `<= 255 B`.
+- `pub fun EncodeQuery(txid: U16, name: String, qtype: RecordType) -> Result[List[U8],DnsError]` — Encodes a standard RFC 1035 recursion-desired query (`RD=1`, `QDCOUNT=1`, `QCLASS=IN`).
+- `pub fun EncodeQueryWithEdns(txid: U16, name: String, qtype: RecordType, ednsUdpSize: I64) -> Result[List[U8],DnsError]` — Encodes an RFC 1035 query, optionally appending an RFC 6891 EDNS0 `OPT` record when `ednsUdpSize > 512`.
+- `pub fun EncodeMessage(msg: DnsMessage) -> Result[List[U8],DnsError]` — Encodes a full `DnsMessage` (queries or responses) in uncompressed wire format.
+- `pub fun EncodeMessageWithLimits(msg: DnsMessage, limits: DnsLimits) -> Result[List[U8],DnsError]` — Encodes a full `DnsMessage` enforcing `limits`.
+- `pub fun FrameTcpMessage(msg: Slice[U8]) -> Result[List[U8],DnsError]` — Prepends the RFC 1035 §4.2.2 2-byte big-endian TCP/DoT length prefix to a DNS wire message.
+- `pub fun DecodeTcpLength(header: Slice[U8]) -> Result[I64,DnsError]` — Reads the RFC 1035 §4.2.2 2-byte big-endian TCP/DoT length prefix.
+- `pub fun DecodeMessage(data: Slice[U8]) -> Result[DnsMessage,DnsError]` — Decodes an RFC 1035 DNS message using default `DnsLimits`.
+- `pub fun DecodeMessageWithLimits(data: Slice[U8], limits: DnsLimits) -> Result[DnsMessage,DnsError]` — Decodes an RFC 1035 DNS message enforcing pre-allocation budgets and pointer loop detection.
+- `pub fun ValidateResponse(resp: DnsMessage, expectedTxid: U16, expectedQuestion: DnsQuestion) -> Result[Unit,DnsError]` — Validates anti-spoofing invariants on a DNS response message:
+- `pub enum DnsErrorKind { InvalidPacket PointerLoop TxidMismatch Truncated LimitExceeded Timeout Network Tls }` — Category of a DNS encoding, decoding, validation, or transport failure.
+- `pub fun DnsErrorKind.Eq(self, other: DnsErrorKind) -> Bool`
+- `pub fun DnsErrorKind.ToString(self) -> String`
+- `pub struct DnsError { pub kind: DnsErrorKind pub message: String }` — Structured error returned by DNS codec and client APIs.
+- `pub fun DnsError.New(kind: DnsErrorKind, message: String) -> DnsError` — Creates a `DnsError` with the given kind and message.
+- `pub fun DnsError.Kind(self) -> DnsErrorKind` — Returns the error category.
+- `pub fun DnsError.Message(self) -> String` — Returns the human-readable error message.
+- `pub fun DnsError.ToString(self) -> String`
+- `pub const DNS_CLASS_IN: U16` — Internet DNS class (`IN`, RFC 1035 §3.2.4).
+- `pub struct DnsLimits { pub maxPacketBytes: I64 pub maxPointerJumps: I64 pub maxRecords: I64 }` — Hard resource budgets enforced before allocating during DNS packet decoding.
+- `pub fun DnsLimits.Default() -> DnsLimits` — Returns default RFC 1035 / EDNS0 safety limits.
+- `pub fun DnsLimits.Validate(self) -> Result[Unit,DnsError]` — Validates that all budget fields are strictly positive and within sane bounds.
+- `pub enum RecordType { A NS CNAME PTR MX TXT AAAA SRV OPT Unknown(U16) }` — DNS resource record type (`QTYPE` / `TYPE`).
+- `pub fun RecordType.Code(self) -> U16` — Returns the 16-bit wire code for this record type.
+- `pub fun RecordType.FromCode(code: U16) -> RecordType` — Maps a 16-bit wire code to a `RecordType`.
+- `pub fun RecordType.Eq(self, other: RecordType) -> Bool`
+- `pub fun RecordType.ToString(self) -> String`
+- `pub struct MxData { pub preference: U16 pub exchange: String }` — Payload for an `MX` record (RFC 1035 §3.3.9).
+- `pub struct SrvData { pub priority: U16 pub weight: U16 pub port: U16 pub target: String }` — Payload for an `SRV` record (RFC 2782).
+- `pub struct OptData { pub udpPayloadSize: U16 pub extRcode: U8 pub version: U8 pub flags: U16 pub options: List[U8] }` — Payload for an `OPT` EDNS0 pseudo-record (RFC 6891).
+- `pub enum RecordData { A(Array[U8,4]) AAAA(Array[U8,16]) CNAME(String) NS(String) PTR(String) MX(MxData) TXT(List[String]) SRV(SrvData) OPT(OptData) Raw(List[U8]) }` — Typed `RDATA` payload of a decoded or constructed DNS resource record.
+- `pub struct DnsQuestion { pub name: String pub qtype: RecordType pub qclass: U16 }` — DNS question entry (RFC 1035 §4.1.2).
+- `pub fun DnsQuestion.New(name: String, qtype: RecordType) -> DnsQuestion` — Constructs an `IN`-class question.
+- `pub fun DnsQuestion.Matches(self, other: DnsQuestion) -> Bool` — Returns `true` if both questions match in normalized domain name, type, and class.
+- `pub struct DnsRecord { pub name: String pub rtype: RecordType pub rclass: U16 pub ttl: U32 pub data: RecordData }` — DNS resource record entry (RFC 1035 §4.1.3).
+- `pub fun DnsRecord.FormatIp(self) -> Option[String]` — Returns the canonical IPv4/IPv6 string if this is an `A` or `AAAA` record.
+- `pub fun DnsRecord.JoinTxt(self) -> String` — Joins multi-segment `TXT` strings into a single string (empty for non-TXT records).
+- `pub struct DnsMessage { pub txid: U16 pub qr: Bool pub opcode: U8 pub aa: Bool pub tc: Bool pub rd: Bool pub ra: Bool pub z: U8 pub rcode: U8 pub questions: List[DnsQuestion] pub answers: List[DnsRecord] pub authorities: List[DnsRecord] pub additionals: List[DnsRecord] }` — Decoded or constructible DNS message (RFC 1035 §4.1).
+- `pub fun DnsMessage.EdnsUdpSize(self) -> Option[U16]` — Returns the advertised EDNS0 UDP payload size from the first `OPT` record, if present.
+- `pub fun DnsMessage.ValidateResponseFor(self, expectedTxid: U16, expectedQuestion: DnsQuestion) -> Result[Unit,DnsError]` — Validates anti-spoofing invariants: `QR == 1`, `txid` match, and exact single `Question` match.
+- `pub fun NormalizeDnsName(name: String) -> String` — Normalizes a DNS domain name to ASCII lowercase with any single trailing dot removed.
+- `pub fun FormatIpv4(octets: Array[U8,4]) -> String` — Formats an IPv4 address in dotted-quad form.
+- `pub fun FormatIpv6(bytes: Array[U8,16]) -> String` — Formats an IPv6 address per RFC 5952 (lowercase hex, longest `>=2` zero run compressed to `::`).
+
