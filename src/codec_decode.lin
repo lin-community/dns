@@ -41,7 +41,7 @@ fun DecodeNameAt(data: Slice[U8], start: I64, limits: DnsLimits) -> DecodedName 
 			return .Ok(DecodedName{ name: sb.Build(); nextPos: nextPos })
 		}
 		if tag == 0xC0u8 {
-			if cur + 1 >= totalLen {
+			if totalLen - cur < 2 {
 				return .Err(ErrTruncated("truncated compression pointer"))
 			}
 			let target = (((b & 0x3Fu8) as I64) << 8) | (data[cur + 1] as I64)
@@ -84,10 +84,10 @@ fun DecodeNameAt(data: Slice[U8], start: I64, limits: DnsLimits) -> DecodedName 
 			return .Err(ErrLimitExceeded("decoded domain label exceeds 63 bytes"))
 		}
 		let labelStart = cur + 1
-		let labelEnd = labelStart + labelLen
-		if labelEnd > totalLen {
+		if labelLen > totalLen - labelStart {
 			return .Err(ErrTruncated("truncated domain label"))
 		}
+		let labelEnd = labelStart + labelLen
 		wireLen += 1 + labelLen
 		if wireLen + 1 > MAX_DNS_NAME_WIRE_LEN {
 			return .Err(ErrLimitExceeded("decoded domain name exceeds 255 wire bytes"))
@@ -111,10 +111,10 @@ fun DecodeRecordData(
 	rdLen: I64,
 	limits: DnsLimits,
 ) -> RecordData ! DnsError {
-	let rdEnd = rdStart + rdLen
-	if rdEnd > data.Len() {
+	if rdLen < 0 || rdStart < 0 || rdStart > data.Len() || rdLen > data.Len() - rdStart {
 		return .Err(ErrTruncated("truncated record RDATA"))
 	}
+	let rdEnd = rdStart + rdLen
 	match rtype {
 		.A => {
 			if rdLen != 4 {
@@ -260,7 +260,7 @@ pub fun DecodeMessageWithLimits(data: Slice[U8], limits: DnsLimits) -> DnsMessag
 	for qi < qdCount {
 		let d = try DecodeNameAt(data, pos, limits)
 		pos = d.nextPos
-		if pos + 4 > data.Len() {
+		if data.Len() - pos < 4 {
 			return .Err(ErrTruncated("truncated DNS question"))
 		}
 		let qtype = RecordType.FromCode(ReadU16Be(data, pos))
@@ -283,7 +283,7 @@ pub fun DecodeMessageWithLimits(data: Slice[U8], limits: DnsLimits) -> DnsMessag
 		for ri < count {
 			let d = try DecodeNameAt(data, pos, limits)
 			pos = d.nextPos
-			if pos + 10 > data.Len() {
+			if data.Len() - pos < 10 {
 				return .Err(ErrTruncated("truncated DNS resource record header"))
 			}
 			let rtype = RecordType.FromCode(ReadU16Be(data, pos))
