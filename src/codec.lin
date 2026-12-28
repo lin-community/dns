@@ -10,27 +10,28 @@ pub const MAX_DNS_NAME_WIRE_LEN: I64 = 255
 pub const DNS_HEADER_LEN: I64 = 12
 
 fun ReadU16Be(data: Slice[U8], off: I64) -> U16 {
-	data[off] as U16 << 8u16 | data[off + 1] as U16
+	((data[off] as U16) << 8u16) | (data[off + 1] as U16)
 }
 
 fun ReadU32Be(data: Slice[U8], off: I64) -> U32 {
-	data[off] as U32 << 24u32 | data[off + 1] as U32 << 16u32 | data[off + 2] as U32 << 8u32 | data[off + 3] as U32
+	((data[off] as U32) << 24u32) | ((data[off + 1] as U32) << 16u32) |
+		((data[off + 2] as U32) << 8u32) | (data[off + 3] as U32)
 }
 
 fun PushU16Be(out: List[U8], v: U16) {
-	out.Push((v >> 8u16 & 0xFFu16) as U8)
+	out.Push(((v >> 8u16) & 0xFFu16) as U8)
 	out.Push((v & 0xFFu16) as U8)
 }
 
 fun PushU32Be(out: List[U8], v: U32) {
-	out.Push((v >> 24u32 & 0xFFu32) as U8)
-	out.Push((v >> 16u32 & 0xFFu32) as U8)
-	out.Push((v >> 8u32 & 0xFFu32) as U8)
+	out.Push(((v >> 24u32) & 0xFFu32) as U8)
+	out.Push(((v >> 16u32) & 0xFFu32) as U8)
+	out.Push(((v >> 8u32) & 0xFFu32) as U8)
 	out.Push((v & 0xFFu32) as U8)
 }
 
 fun SetU16Be(out: List[U8], off: I64, v: U16) {
-	out.Set(off, (v >> 8u16 & 0xFFu16) as U8)
+	out.Set(off, ((v >> 8u16) & 0xFFu16) as U8)
 	out.Set(off + 1, (v & 0xFFu16) as U8)
 }
 
@@ -127,7 +128,7 @@ fun EncodeRecord(rr: DnsRecord, out: List[U8]) -> Unit ! DnsError {
 	match rr.data {
 		.OPT(opt) => {
 			PushU16Be(out, opt.udpPayloadSize)
-			let ttl = opt.extRcode as U32 << 24u32 | opt.version as U32 << 16u32 | opt.flags as U32
+			let ttl = ((opt.extRcode as U32) << 24u32) | ((opt.version as U32) << 16u32) | (opt.flags as U32)
 			PushU32Be(out, ttl)
 			if opt.options.Len() > 65535 {
 				return .Err(ErrLimitExceeded("OPT RDATA exceeds 65535 bytes"))
@@ -248,7 +249,8 @@ pub fun EncodeMessageWithLimits(msg: DnsMessage, limits: DnsLimits) -> List[U8] 
 	if total > limits.maxRecords {
 		return .Err(ErrLimitExceeded("record count exceeds maxRecords"))
 	}
-	if msg.questions.Len() > 65535 || msg.answers.Len() > 65535 || msg.authorities.Len() > 65535 || msg.additionals.Len() > 65535 {
+	if msg.questions.Len() > 65535 || msg.answers.Len() > 65535 ||
+			msg.authorities.Len() > 65535 || msg.additionals.Len() > 65535 {
 		return .Err(ErrLimitExceeded("section count exceeds 65535"))
 	}
 	let out = List[U8].WithCapacity(128)
@@ -257,7 +259,7 @@ pub fun EncodeMessageWithLimits(msg: DnsMessage, limits: DnsLimits) -> List[U8] 
 	if msg.qr {
 		flags = flags | 0x8000u16
 	}
-	flags = flags | (msg.opcode as U16 & 0x0Fu16) << 11u16
+	flags = flags | (((msg.opcode as U16) & 0x0Fu16) << 11u16)
 	if msg.aa {
 		flags = flags | 0x0400u16
 	}
@@ -270,8 +272,8 @@ pub fun EncodeMessageWithLimits(msg: DnsMessage, limits: DnsLimits) -> List[U8] 
 	if msg.ra {
 		flags = flags | 0x0080u16
 	}
-	flags = flags | (msg.z as U16 & 0x07u16) << 4u16
-	flags = flags | msg.rcode as U16 & 0x0Fu16
+	flags = flags | (((msg.z as U16) & 0x07u16) << 4u16)
+	flags = flags | ((msg.rcode as U16) & 0x0Fu16)
 	PushU16Be(out, flags)
 	PushU16Be(out, msg.questions.Len() as U16)
 	PushU16Be(out, msg.answers.Len() as U16)

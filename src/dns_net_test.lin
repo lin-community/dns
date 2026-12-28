@@ -24,13 +24,19 @@ fun MakeAResponse(txid: U16, qname: String, tc: Bool, a: U8, b: U8, c: U8, d: U8
 		z: 0u8
 		rcode: 0u8
 		questions: [DnsQuestion.New(qname, .A)]
-		answers: if tc { [] } else { [DnsRecord{
-			name: qname
-			rtype: .A
-			rclass: DNS_CLASS_IN
-			ttl: 120u32
-			data: .A(ip)
-		}] }
+		answers: if tc {
+			[]
+		} else {
+			[
+				DnsRecord{
+					name: qname
+					rtype: .A
+					rclass: DNS_CLASS_IN
+					ttl: 120u32
+					data: .A(ip)
+				},
+			]
+		}
 		authorities: []
 		additionals: []
 	}
@@ -89,7 +95,7 @@ fun TrustedClientConfigFor(certDer: List[U8]) -> tls.TlsClientConfig {
 @Test
 fun TestLoopbackUdpEdnsAndAntiSpoof(t: ^testing.Test) {
 	// Loopback UDP mock server on ephemeral port :0 with >= 50ms Winsock-safe timeouts (C8).
-	var srv = match net.UdpSocket.Bind(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+	let srv = match net.UdpSocket.Bind(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(s) => s
 		.Err(e) => {
 			t.Fail("udp bind failed: " + e.ToString())
@@ -177,7 +183,7 @@ fun TestLoopbackUdpTruncatedTcpFallback(t: ^testing.Test) {
 		}
 	}
 	let port = udpSrv.Port()
-	var tcpSrv = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), port)) {
+	let tcpSrv = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), port)) {
 		.Ok(l) => l
 		.Err(e) => {
 			udpSrv.Close()
@@ -207,7 +213,15 @@ fun TestLoopbackUdpTruncatedTcpFallback(t: ^testing.Test) {
 								c.SetReadTimeout(time.Duration.FromMillis(2000))
 								c.SetWriteTimeout(time.Duration.FromMillis(2000))
 								let tq = ReadTcpQuery(var c)
-								let fullResp = MakeAResponse(tq.txid, tq.questions[0].name, false, 10u8, 20u8, 30u8, 40u8)
+								let fullResp = MakeAResponse(
+									tq.txid,
+									tq.questions[0].name,
+									false,
+									10u8,
+									20u8,
+									30u8,
+									40u8,
+								)
 								match FrameTcpMessage(fullResp.AsSlice()) {
 									.Ok(framed) => {
 										_ = io.WriteAll[net.TcpStream](var c, framed.AsSlice())
@@ -256,7 +270,7 @@ fun TestLoopbackDotTls13AndBadCertRejected(t: ^testing.Test) {
 	}
 	srvCfg.readTimeoutMs = 2000
 	srvCfg.writeTimeoutMs = 2000
-	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+	let listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
 			t.Fail("dot listen failed: " + e.ToString())
@@ -314,7 +328,15 @@ fun TestLoopbackDotTls13AndBadCertRejected(t: ^testing.Test) {
 										if alive {
 											match DecodeMessage(body.AsSlice()) {
 												.Ok(q) => {
-													let resp = MakeAResponse(q.txid, q.questions[0].name, false, 198u8, 51u8, 100u8, 7u8)
+													let resp = MakeAResponse(
+														q.txid,
+														q.questions[0].name,
+														false,
+														198u8,
+														51u8,
+														100u8,
+														7u8,
+													)
 													match FrameTcpMessage(resp.AsSlice()) {
 														.Ok(framed) => {
 															_ = s.WriteAll(framed)
@@ -347,7 +369,10 @@ fun TestLoopbackDotTls13AndBadCertRejected(t: ^testing.Test) {
 	}
 
 	// 1. Trusted root CA -> succeeds.
-	let goodClient = DnsClient.NewWithTls(DnsClientOptions{ timeoutMs: 2000; maxRetries: 0; ednsUdpSize: 4096 }, TrustedClientConfigFor(certDer))
+	let goodClient = DnsClient.NewWithTls(
+		DnsClientOptions{ timeoutMs: 2000; maxRetries: 0; ednsUdpSize: 4096 },
+		TrustedClientConfigFor(certDer),
+	)
 	match goodClient.QueryDot(serverAddr, "dot.local", .A) {
 		.Ok(resp) => {
 			t.Equal(resp.answers.Len(), 1)
@@ -387,7 +412,7 @@ fun TestLoopbackDohHttpsPostAndSchemeCheck(t: ^testing.Test) {
 	srvCfg.alpnProtocols = ["http/1.1"]
 	srvCfg.readTimeoutMs = 2000
 	srvCfg.writeTimeoutMs = 2000
-	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+	let listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
 			t.Fail("doh listen failed: " + e.ToString())
@@ -422,7 +447,8 @@ fun TestLoopbackDohHttpsPostAndSchemeCheck(t: ^testing.Test) {
 											if hdrEnd < 0 {
 												var i: I64 = 0
 												for i + 3 < raw.Len() {
-													if raw[i] == b'\r' && raw[i + 1] == b'\n' && raw[i + 2] == b'\r' && raw[i + 3] == b'\n' {
+													if raw[i] == b'\r' && raw[i + 1] == b'\n' &&
+															raw[i + 2] == b'\r' && raw[i + 3] == b'\n' {
 														hdrEnd = i + 4
 														break
 													}
@@ -443,7 +469,9 @@ fun TestLoopbackDohHttpsPostAndSchemeCheck(t: ^testing.Test) {
 													}
 												}
 											}
-											if hdrEnd > 0 && raw.Len() - hdrEnd >= contentLen { break }
+											if hdrEnd > 0 && raw.Len() - hdrEnd >= contentLen {
+												break
+											}
 										}
 									}
 									.Err(_) => {
@@ -454,8 +482,18 @@ fun TestLoopbackDohHttpsPostAndSchemeCheck(t: ^testing.Test) {
 							if hdrEnd > 0 && raw.Len() - hdrEnd >= contentLen && contentLen > 0 {
 								match DecodeMessage(raw.AsSlice()[hdrEnd..hdrEnd + contentLen]) {
 									.Ok(q) => {
-										let respBody = MakeAResponse(q.txid, q.questions[0].name, false, 203u8, 0u8, 113u8, 53u8)
-										let head = "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: " + respBody.Len().ToString() + "\r\nConnection: close\r\n\r\n"
+										let respBody = MakeAResponse(
+											q.txid,
+											q.questions[0].name,
+											false,
+											203u8,
+											0u8,
+											113u8,
+											53u8,
+										)
+										let head = "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: " +
+											respBody.Len().ToString() +
+											"\r\nConnection: close\r\n\r\n"
 										let out = List[U8].WithCapacity(head.Len() + respBody.Len())
 										out.AppendSlice(head.Bytes())
 										out.AppendSlice(respBody.AsSlice())
@@ -478,7 +516,10 @@ fun TestLoopbackDohHttpsPostAndSchemeCheck(t: ^testing.Test) {
 		ok
 	}
 
-	let client = DnsClient.NewWithTls(DnsClientOptions{ timeoutMs: 2000; maxRetries: 0; ednsUdpSize: 4096 }, TrustedClientConfigFor(certDer))
+	let client = DnsClient.NewWithTls(
+		DnsClientOptions{ timeoutMs: 2000; maxRetries: 0; ednsUdpSize: 4096 },
+		TrustedClientConfigFor(certDer),
+	)
 	match client.QueryDoh(url, "doh.local", .A) {
 		.Ok(resp) => {
 			t.Equal(resp.answers.Len(), 1)

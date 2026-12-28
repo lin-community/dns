@@ -76,14 +76,28 @@ def DnsClient {
 	}
 
 	/// Sends a DNS query over UDP using an explicit transaction ID (useful for deterministic testing).
-	pub fun QueryUdpWithTxid(self, server: String, txid: U16, name: String, qtype: RecordType) -> DnsMessage ! DnsError {
+	pub fun QueryUdpWithTxid(
+		self,
+		server: String,
+		txid: U16,
+		name: String,
+		qtype: RecordType,
+	) -> DnsMessage ! DnsError {
 		try self.limits.Validate()
 		let addr = try ParseServerAddr(server, 53u16)
 		let edns = self.NormalizedEdnsSize()
 		let query = try EncodeQueryWithEdns(txid, name, qtype, edns)
 		let expectedQ = DnsQuestion.New(name, qtype)
-		let recvMax = if edns > DEFAULT_UDP_RECV_BUF { edns } else { DEFAULT_UDP_RECV_BUF }
-		let bindIp = if addr.ip.IsV6() { net.IpAddr.UnspecifiedV6() } else { net.IpAddr.UnspecifiedV4() }
+		let recvMax = if edns > DEFAULT_UDP_RECV_BUF {
+			edns
+		} else {
+			DEFAULT_UDP_RECV_BUF
+		}
+		let bindIp = if addr.ip.IsV6() {
+			net.IpAddr.UnspecifiedV6()
+		} else {
+			net.IpAddr.UnspecifiedV4()
+		}
 		var sock = match net.UdpSocket.Bind(net.SocketAddr.New(bindIp, 0u16)) {
 			.Ok(s) => s
 			.Err(e) => return .Err(ErrNetwork("udp bind failed: " + e.ToString()))
@@ -95,7 +109,11 @@ def DnsClient {
 		sock.SetReadTimeout(dur)
 		sock.SetWriteTimeout(dur)
 
-		let retries = if self.options.maxRetries < 0 { 0 } else { self.options.maxRetries }
+		let retries = if self.options.maxRetries < 0 {
+			0
+		} else {
+			self.options.maxRetries
+		}
 		let buf = List[U8].WithCapacity(recvMax)
 		var attempt: I64 = 0
 		for attempt <= retries {
@@ -137,14 +155,20 @@ def DnsClient {
 	}
 
 	/// Sends a DNS query over TCP using an explicit transaction ID.
-	pub fun QueryTcpWithTxid(self, server: String, txid: U16, name: String, qtype: RecordType) -> DnsMessage ! DnsError {
+	pub fun QueryTcpWithTxid(
+		self,
+		server: String,
+		txid: U16,
+		name: String,
+		qtype: RecordType,
+	) -> DnsMessage ! DnsError {
 		try self.limits.Validate()
 		let addr = try ParseServerAddr(server, 53u16)
 		let query = try EncodeQuery(txid, name, qtype)
 		let framed = try FrameTcpMessage(query.AsSlice())
 		let expectedQ = DnsQuestion.New(name, qtype)
 		let dur = MsToDuration(self.options.timeoutMs)
-		let connOpts = net.ConnectOptions{ timeout: dur; noDelay: true; keepAlive: false }
+		let connOpts = net.ConnectConfig{ timeout: dur; noDelay: true; keepAlive: false }
 		var tcp = match net.TcpStream.ConnectWith(addr, connOpts) {
 			.Ok(s) => s
 			.Err(e) => return .Err(MapIoError("tcp connect failed", e))
@@ -176,7 +200,13 @@ def DnsClient {
 	}
 
 	/// Sends a DNS query over DoT using an explicit transaction ID.
-	pub fun QueryDotWithTxid(self, server: String, txid: U16, name: String, qtype: RecordType) -> DnsMessage ! DnsError {
+	pub fun QueryDotWithTxid(
+		self,
+		server: String,
+		txid: U16,
+		name: String,
+		qtype: RecordType,
+	) -> DnsMessage ! DnsError {
 		try self.limits.Validate()
 		let hp = try ParseHostPort(server, 853)
 		let query = try EncodeQuery(txid, name, qtype)
@@ -255,15 +285,21 @@ def DnsClient {
 	}
 
 	fun NormalizedEdnsSize(self) -> I64 {
-		if self.options.ednsUdpSize <= 0 { return 0 }
-		if self.options.ednsUdpSize < 512 { return 512 }
-		if self.options.ednsUdpSize > 65535 { return 65535 }
+		if self.options.ednsUdpSize <= 0 {
+			return 0
+		}
+		if self.options.ednsUdpSize < 512 {
+			return 512
+		}
+		if self.options.ednsUdpSize > 65535 {
+			return 65535
+		}
 		self.options.ednsUdpSize
 	}
 }
 
 fun NextTxid() -> U16 ! DnsError {
-	match rand.RandomU64() {
+	match rand.U64() {
 		.Ok(v) => .Ok((v & 0xFFFFu64) as U16)
 		.Err(e) => .Err(ErrNetwork("CSPRNG failed generating DNS txid: " + e.ToString()))
 	}
@@ -285,12 +321,16 @@ fun IsTimeoutIoError(e: io.IoError) -> Bool {
 }
 
 fun MapIoError(prefix: String, e: io.IoError) -> DnsError {
-	if IsTimeoutIoError(e) { return ErrTimeout(prefix + ": " + e.ToString()) }
+	if IsTimeoutIoError(e) {
+		return ErrTimeout(prefix + ": " + e.ToString())
+	}
 	ErrNetwork(prefix + ": " + e.ToString())
 }
 
 fun MapTlsError(msg: String) -> DnsError {
-	if msg.ToAsciiLower().Contains("timed out") { return ErrTimeout(msg) }
+	if msg.ToAsciiLower().Contains("timed out") {
+		return ErrTimeout(msg)
+	}
 	ErrTls(msg)
 }
 
@@ -333,7 +373,9 @@ fun ReadTlsExact(var stream: tls.TlsStream, n: I64) -> List[U8] ! DnsError {
 
 fun ParsePort(s: String) -> I64 ! DnsError {
 	let trimmed = s.Trim()
-	if trimmed.Len() == 0 { return .Err(ErrInvalidPacket("empty port")) }
+	if trimmed.Len() == 0 {
+		return .Err(ErrInvalidPacket("empty port"))
+	}
 	let p = match I64.Parse(trimmed) {
 		.Some(v) => v
 		.None => return .Err(ErrInvalidPacket("invalid port: " + s))
@@ -351,7 +393,9 @@ struct HostPort {
 
 fun ParseHostPort(server: String, defaultPort: I64) -> HostPort ! DnsError {
 	let s = server.Trim()
-	if s.Len() == 0 { return .Err(ErrInvalidPacket("DNS server address is empty")) }
+	if s.Len() == 0 {
+		return .Err(ErrInvalidPacket("DNS server address is empty"))
+	}
 	if s.ByteAt(0) == b'[' {
 		var closeIdx: I64 = -1
 		var i: I64 = 1
@@ -386,7 +430,9 @@ fun ParseHostPort(server: String, defaultPort: I64) -> HostPort ! DnsError {
 		}
 		i += 1
 	}
-	if colonCount == 0 { return .Ok(HostPort{ host: s; port: defaultPort }) }
+	if colonCount == 0 {
+		return .Ok(HostPort{ host: s; port: defaultPort })
+	}
 	if colonCount > 1 {
 		// Bare IPv6 literal without port.
 		return .Ok(HostPort{ host: s; port: defaultPort })
@@ -411,7 +457,9 @@ fun ParseServerAddr(server: String, defaultPort: U16) -> net.SocketAddr ! DnsErr
 fun GetHeaderIgnoreCase(headers: Map[String, String], key: String) -> ?String {
 	let lk = key.ToAsciiLower()
 	for k, v in headers {
-		if k.ToAsciiLower() == lk { return .Some(v) }
+		if k.ToAsciiLower() == lk {
+			return .Some(v)
+		}
 	}
 	.None
 }

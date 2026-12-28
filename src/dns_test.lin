@@ -36,21 +36,30 @@ fun RepeatChar(ch: U8, count: I64) -> String {
 fun ExpectErrKind(t: ^testing.Test, r: DnsMessage ! DnsError, expected: DnsErrorKind, label: String) {
 	match r {
 		.Ok(_) => t.Fail(label + ": expected error " + expected.ToString() + ", got Ok")
-		.Err(e) => t.Assert(e.Kind() == expected, label + ": got " + e.Kind().ToString() + " (" + e.Message() + "), want " + expected.ToString())
+		.Err(e) => t.Assert(
+			e.Kind() == expected,
+			label + ": got " + e.Kind().ToString() + " (" + e.Message() + "), want " + expected.ToString(),
+		)
 	}
 }
 
 fun ExpectBytesErrKind(t: ^testing.Test, r: List[U8] ! DnsError, expected: DnsErrorKind, label: String) {
 	match r {
 		.Ok(_) => t.Fail(label + ": expected error " + expected.ToString() + ", got Ok")
-		.Err(e) => t.Assert(e.Kind() == expected, label + ": got " + e.Kind().ToString() + " (" + e.Message() + "), want " + expected.ToString())
+		.Err(e) => t.Assert(
+			e.Kind() == expected,
+			label + ": got " + e.Kind().ToString() + " (" + e.Message() + "), want " + expected.ToString(),
+		)
 	}
 }
 
 fun ExpectUnitErrKind(t: ^testing.Test, r: Unit ! DnsError, expected: DnsErrorKind, label: String) {
 	match r {
 		.Ok(_) => t.Fail(label + ": expected error " + expected.ToString() + ", got Ok")
-		.Err(e) => t.Assert(e.Kind() == expected, label + ": got " + e.Kind().ToString() + " (" + e.Message() + "), want " + expected.ToString())
+		.Err(e) => t.Assert(
+			e.Kind() == expected,
+			label + ": got " + e.Kind().ToString() + " (" + e.Message() + "), want " + expected.ToString(),
+		)
 	}
 }
 
@@ -251,7 +260,8 @@ fun TestDecodeMultiSegmentTxtGolden(t: ^testing.Test) {
 	let seg1 = "07763d7370663120"
 	let seg2 = "18696e636c7564653a5f7370662e6578616d706c652e636f6d"
 	let seg3 = "05202d616c6c"
-	let pkt = HexToBytes("2222 8180 0001 0001 0000 0000 076578616d706c65 03636f6d 00 0010 0001 c00c 0010 0001 0000003c 0027 " + seg1 + seg2 + seg3)
+	let pkt = HexToBytes("2222 8180 0001 0001 0000 0000 076578616d706c65 03636f6d 00 0010 0001 c00c 0010 0001 0000003c 0027 " +
+		seg1 + seg2 + seg3)
 	match DecodeMessage(pkt.AsSlice()) {
 		.Ok(msg) => {
 			t.Equal(msg.answers.Len(), 1)
@@ -316,80 +326,92 @@ fun TestRoundTripAllRecordTypes(t: ^testing.Test) {
 		z: 0u8
 		rcode: 0u8
 		questions: [DnsQuestion.New("example.com", .A)]
-		answers: [DnsRecord{
-			name: "example.com"
-			rtype: .A
-			rclass: DNS_CLASS_IN
-			ttl: 60u32
-			data: .A(v4)
-		}, DnsRecord{
-			name: "example.com"
-			rtype: .AAAA
-			rclass: DNS_CLASS_IN
-			ttl: 120u32
-			data: .AAAA(v6)
-		}, DnsRecord{
-			name: "www.example.com"
-			rtype: .CNAME
-			rclass: DNS_CLASS_IN
-			ttl: 180u32
-			data: .CNAME("example.com")
-		}, DnsRecord{
-			name: "example.com"
-			rtype: .MX
-			rclass: DNS_CLASS_IN
-			ttl: 300u32
-			data: .MX(MxData{ preference: 10u16; exchange: "mail.example.com" })
-		}, DnsRecord{
-			name: "example.com"
-			rtype: .TXT
-			rclass: DNS_CLASS_IN
-			ttl: 60u32
-			data: .TXT(["hello", " ", "world"])
-		}, DnsRecord{
-			name: "_svc._tcp.example.com"
-			rtype: .SRV
-			rclass: DNS_CLASS_IN
-			ttl: 60u32
-			data: .SRV(SrvData{
-				priority: 5u16
-				weight: 10u16
-				port: 443u16
-				target: "svc.example.com"
-			})
-		}, DnsRecord{
-			name: "1.2.0.192.in-addr.arpa"
-			rtype: .PTR
-			rclass: DNS_CLASS_IN
-			ttl: 600u32
-			data: .PTR("host.example.com")
-		}, DnsRecord{
-			name: "example.com"
-			rtype: .NS
-			rclass: DNS_CLASS_IN
-			ttl: 3600u32
-			data: .NS("ns1.example.com")
-		}, DnsRecord{
-			name: "example.com"
-			rtype: .Unknown(257u16)
-			rclass: DNS_CLASS_IN
-			ttl: 300u32
-			data: .Raw([0u8, 5u8, b'i', b's', b's', b'u', b'e'])
-		}]
+		answers: [
+			DnsRecord{
+				name: "example.com"
+				rtype: .A
+				rclass: DNS_CLASS_IN
+				ttl: 60u32
+				data: .A(v4)
+			},
+			DnsRecord{
+				name: "example.com"
+				rtype: .AAAA
+				rclass: DNS_CLASS_IN
+				ttl: 120u32
+				data: .AAAA(v6)
+			},
+			DnsRecord{
+				name: "www.example.com"
+				rtype: .CNAME
+				rclass: DNS_CLASS_IN
+				ttl: 180u32
+				data: .CNAME("example.com")
+			},
+			DnsRecord{
+				name: "example.com"
+				rtype: .MX
+				rclass: DNS_CLASS_IN
+				ttl: 300u32
+				data: .MX(MxData{ preference: 10u16; exchange: "mail.example.com" })
+			},
+			DnsRecord{
+				name: "example.com"
+				rtype: .TXT
+				rclass: DNS_CLASS_IN
+				ttl: 60u32
+				data: .TXT(["hello", " ", "world"])
+			},
+			DnsRecord{
+				name: "_svc._tcp.example.com"
+				rtype: .SRV
+				rclass: DNS_CLASS_IN
+				ttl: 60u32
+				data: .SRV(SrvData{
+					priority: 5u16
+					weight: 10u16
+					port: 443u16
+					target: "svc.example.com"
+				})
+			},
+			DnsRecord{
+				name: "1.2.0.192.in-addr.arpa"
+				rtype: .PTR
+				rclass: DNS_CLASS_IN
+				ttl: 600u32
+				data: .PTR("host.example.com")
+			},
+			DnsRecord{
+				name: "example.com"
+				rtype: .NS
+				rclass: DNS_CLASS_IN
+				ttl: 3600u32
+				data: .NS("ns1.example.com")
+			},
+			DnsRecord{
+				name: "example.com"
+				rtype: .Unknown(257u16)
+				rclass: DNS_CLASS_IN
+				ttl: 300u32
+				data: .Raw([0u8, 5u8, b'i', b's', b's', b'u', b'e'])
+			},
+		]
 		authorities: []
-		additionals: [DnsRecord{
-			name: ""
-			rtype: .OPT
-			rclass: 4096u16
-			ttl: 0u32
-			data: .OPT(OptData{
-				udpPayloadSize: 4096u16
-				extRcode: 0u8
-				version: 0u8
-				flags: 0u16
-				options: []
-			})
-		}]
+		additionals: [
+			DnsRecord{
+				name: ""
+				rtype: .OPT
+				rclass: 4096u16
+				ttl: 0u32
+				data: .OPT(OptData{
+					udpPayloadSize: 4096u16
+					extRcode: 0u8
+					version: 0u8
+					flags: 0u16
+					options: []
+				})
+			},
+		]
 	}
 	let wire = match EncodeMessage(msg) {
 		.Ok(w) => w
@@ -484,7 +506,7 @@ fun MakePointerChain(jumps: I64) -> List[U8] {
 	var i: I64 = 0
 	for i < jumps {
 		let next = 12 + (i + 1) * 2
-		buf.Push((0xC0 | next >> 8 & 0x3F) as U8)
+		buf.Push((0xC0 | ((next >> 8) & 0x3F)) as U8)
 		buf.Push((next & 0xFF) as U8)
 		i += 1
 	}
@@ -551,7 +573,8 @@ fun TestLabelAndDomainLengthBoundaries(t: ^testing.Test) {
 	ExpectBytesErrKind(t, EncodeQuery(1u16, lbl64 + ".com", .A), .LimitExceeded, "64B label encode")
 
 	// Wire length boundary: 4 labels of 63,63,63,61 -> 64+64+64+62+1 = 255 wire bytes (OK).
-	let maxName = RepeatChar(b'a', 63) + "." + RepeatChar(b'b', 63) + "." + RepeatChar(b'c', 63) + "." + RepeatChar(b'd', 61)
+	let maxName = RepeatChar(b'a', 63) + "." + RepeatChar(b'b', 63) + "." + RepeatChar(b'c', 63) + "." +
+		RepeatChar(b'd', 61)
 	match EncodeQuery(2u16, maxName, .A) {
 		.Ok(w) => {
 			match DecodeMessage(w.AsSlice()) {
@@ -627,9 +650,19 @@ fun TestAntiSpoofingValidation(t: ^testing.Test) {
 	// Txid mismatch.
 	ExpectUnitErrKind(t, ValidateResponse(validMsg, 0x9999u16, q), .TxidMismatch, "wrong txid")
 	// Question name mismatch.
-	ExpectUnitErrKind(t, ValidateResponse(validMsg, 0x1234u16, DnsQuestion.New("evil.com", .A)), .InvalidPacket, "wrong qname")
+	ExpectUnitErrKind(
+		t,
+		ValidateResponse(validMsg, 0x1234u16, DnsQuestion.New("evil.com", .A)),
+		.InvalidPacket,
+		"wrong qname",
+	)
 	// Question type mismatch.
-	ExpectUnitErrKind(t, ValidateResponse(validMsg, 0x1234u16, DnsQuestion.New("example.com", .AAAA)), .InvalidPacket, "wrong qtype")
+	ExpectUnitErrKind(
+		t,
+		ValidateResponse(validMsg, 0x1234u16, DnsQuestion.New("example.com", .AAAA)),
+		.InvalidPacket,
+		"wrong qtype",
+	)
 	// QR == 0 spoof packet.
 	let spoofQr = HexToBytes("1234 0180 0001 0001 0000 0000 076578616d706c65 03636f6d 00 0001 0001 c00c 0001 0001 0000012c 0004 5db8d822")
 	match DecodeMessage(spoofQr.AsSlice()) {
@@ -650,7 +683,7 @@ fun TestCodecRoundTripStress2000(t: ^testing.Test) {
 		let host = "node" + (i % 100).ToString() + ".svc" + (i % 17).ToString() + ".internal"
 		var octs = Array[U8, 4].Zero()
 		octs[0] = 10u8
-		octs[1] = (i >> 8 & 0xFF) as U8
+		octs[1] = ((i >> 8) & 0xFF) as U8
 		octs[2] = (i & 0xFF) as U8
 		octs[3] = (i * 7 & 0xFF) as U8
 		let msg = DnsMessage{
@@ -664,13 +697,15 @@ fun TestCodecRoundTripStress2000(t: ^testing.Test) {
 			z: 0u8
 			rcode: 0u8
 			questions: [DnsQuestion.New(host, .A)]
-			answers: [DnsRecord{
-				name: host
-				rtype: .A
-				rclass: DNS_CLASS_IN
-				ttl: (60 + i % 300) as U32
-				data: .A(octs)
-			}]
+			answers: [
+				DnsRecord{
+					name: host
+					rtype: .A
+					rclass: DNS_CLASS_IN
+					ttl: (60 + i % 300) as U32
+					data: .A(octs)
+				},
+			]
 			authorities: []
 			additionals: []
 		}
@@ -692,7 +727,10 @@ fun TestCodecRoundTripStress2000(t: ^testing.Test) {
 		t.Equal(dec.answers.Len(), 1)
 		match dec.answers[0].data {
 			.A(got) => {
-				t.Assert(got[0] == octs[0] && got[1] == octs[1] && got[2] == octs[2] && got[3] == octs[3], "IP mismatch at " + i.ToString())
+				t.Assert(
+					got[0] == octs[0] && got[1] == octs[1] && got[2] == octs[2] && got[3] == octs[3],
+					"IP mismatch at " + i.ToString(),
+				)
 			}
 			_ => t.Fail("expected A record")
 		}
