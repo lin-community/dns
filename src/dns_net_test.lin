@@ -538,3 +538,113 @@ fun TestLoopbackDohHttpsPostAndSchemeCheck(t: ^testing.Test) {
 	}
 	t.Assert(task.Join(), "mock DoH server did not finish cleanly")
 }
+
+@Test
+fun TestLoopbackUdpBatchQueryAndServer(t: ^testing.Test) {
+	var srv = match DnsUdpServer.Bind("127.0.0.1:0", 32, DnsLimits.Default()) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("DnsUdpServer.Bind failed: " + e.ToString())
+			return
+		}
+	}
+	srv.SetReadTimeout(time.Duration.FromMillis(2000))
+	t.Assert(srv.Capabilities().IsOk(), "DnsUdpServer.Capabilities should succeed")
+	let port = srv.Port()
+	let addr = "127.0.0.1:" + (port as I64).ToString()
+
+	let burstCount: I64 = 24
+	let srvTask = spawn {
+		var s = srv
+		var totalHandled: I64 = 0
+		var rounds: I64 = 0
+		for rounds < 32 && totalHandled < burstCount {
+			match s.ServeBatch((req: DnsMessage) => {
+				if req.questions.Len() == 0 {
+					return Option[DnsMessage].None
+				}
+				let qname = req.questions[0].name
+				var lastOctet: U8 = 1u8
+				// Parse host index from "node<idx>.batch.local"
+				if qname.StartsWith("node") {
+					if let .Some(dot) = qname.IndexOf(".") {
+						let numStr = String.FromBytes(qname.Bytes()[4..dot])
+						if let .Some(idx) = I64.Parse(numStr) {
+							lastOctet = (idx + 10 & 0xFF) as U8
+						}
+					}
+				}
+				var ip = Array[U8, 4].Zero()
+				ip[0] = 10u8
+				ip[1] = 22u8
+				ip[2] = 0u8
+				ip[3] = lastOctet
+				Option[DnsMessage].Some(DnsMessage{
+					txid: req.txid
+					qr: true
+					opcode: 0u8
+					aa: true
+					tc: false
+					rd: true
+					ra: true
+					z: 0u8
+					rcode: 0u8
+					questions: [req.questions[0]]
+					answers: [
+						DnsRecord{
+							name: qname
+							rtype: .A
+							rclass: DNS_CLASS_IN
+							ttl: 60u32
+							data: .A(ip)
+						},
+					]
+					authorities: []
+					additionals: []
+				})
+			}) {
+				.Ok(n) => {
+					totalHandled += n
+					if n == 0 {
+						break
+					}
+				}
+				.Err(_) => break
+			}
+			rounds += 1
+		}
+		s.Close()
+		totalHandled
+	}
+
+	let queries = List[DnsUdpBatchQuery].WithCapacity(burstCount)
+	var i: I64 = 0
+	for i < burstCount {
+		queries.Push(DnsUdpBatchQuery.New("node" + i.ToString() + ".batch.local", .A))
+		i += 1
+	}
+	let client = DnsClient.NewWithOptions(DnsClientOptions{ timeoutMs: 2000; maxRetries: 1; ednsUdpSize: 4096 })
+	match client.QueryUdpBatch(addr, queries.AsSlice()) {
+		.Ok(results) => {
+			t.Equal(results.Len(), burstCount)
+			var k: I64 = 0
+			for k < burstCount {
+				t.Assert(results[k].IsOk(), "batch query " + k.ToString() + " should succeed")
+				match results[k].response {
+					.Some(resp) => {
+						t.Equal(resp.answers.Len(), 1)
+						let expectedIp = "10.22.0." + (k + 10).ToString()
+						match resp.answers[0].FormatIp() {
+							.Some(ip) => t.Equal(ip, expectedIp)
+							.None => t.Fail("expected IPv4 answer for batch query " + k.ToString())
+						}
+					}
+					.None => t.Fail("missing response for batch query " + k.ToString())
+				}
+				k += 1
+			}
+		}
+		.Err(e) => t.Fail("QueryUdpBatch failed: " + e.ToString())
+	}
+	t.Equal(srvTask.Join(), burstCount)
+}

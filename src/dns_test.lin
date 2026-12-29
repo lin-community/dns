@@ -67,6 +67,7 @@ fun ExpectUnitErrKind(t: ^testing.Test, r: Unit ! DnsError, expected: DnsErrorKi
 // Layer 3 (placed first per C19): Concurrent --race codec stress (4 workers)
 // ============================================================================
 
+@When(BuildTarget.HAS_THREADS)
 @Test
 fun TestConcurrentCodecRaceStress(t: ^testing.Test) {
 	// Shared immutable RFC 1035 golden response packets decoded concurrently by 4 workers.
