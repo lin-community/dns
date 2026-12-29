@@ -1,5 +1,7 @@
 # dns
 
+[English](README.md) | 简体中文
+
 纯 Lin 实现的 **RFC 1035** DNS 报文编解码库（Sans-IO）与目标门控（`BuildTarget.HAS_NET`）客户端，支持 **UDP**（默认 4096 B 接收缓冲、可选 EDNS0 `OPT` 记录、遇 `TC=1` 自动回退 TCP）、**DNS-over-TCP**（RFC 1035 §4.2.2）、**DNS-over-TLS**（RFC 7858）与 **DNS-over-HTTPS**（RFC 8484 POST `application/dns-message`）。基于 [`lin-community/tls`](https://github.com/lin-community/tls)，零 `std.ffi`/`core.ffi`/`@Extern`/`@Link`（`[pure]`）。
 
 ## 核心特性

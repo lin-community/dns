@@ -1,5 +1,7 @@
 # dns
 
+English | [简体中文](README.zh-CN.md)
+
 Pure-Lin **RFC 1035** DNS wire codec (Sans-IO) and target-gated (`BuildTarget.HAS_NET`) client supporting **UDP** (4096 B receive buffer, optional EDNS0 `OPT` RR, automatic `TC=1` → TCP fallback), **DNS-over-TCP** (RFC 1035 §4.2.2), **DNS-over-TLS** (RFC 7858), and **DNS-over-HTTPS** (RFC 8484 POST `application/dns-message`). Built on top of [`lin-community/tls`](https://github.com/lin-community/tls) with zero `std.ffi`/`core.ffi`/`@Extern`/`@Link` (`[pure]`).
 
 ## Features
