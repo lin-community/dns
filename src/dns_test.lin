@@ -503,14 +503,22 @@ fun TestTcpFramingHelpers(t: ^testing.Test) {
 // ============================================================================
 
 fun MakePointerChain(jumps: I64) -> List[U8] {
-	let buf = HexToBytes("1234 8180 0001 0000 0000 0000")
-	var i: I64 = 0
-	for i < jumps {
-		let next = 12 + (i + 1) * 2
-		buf.Push((0xC0 | ((next >> 8) & 0x3F)) as U8)
-		buf.Push((next & 0xFF) as U8)
-		i += 1
-	}
+	// Valid RFC 1035 backward pointer chain:
+	// Question 1: "a" (offset 12: 01 61 00, qtype=A, qclass=IN)
+	// Questions 2..(jumps+1): each is a 2-byte backward pointer to the previous question's name offset!
+	// Question (jumps+1) therefore traverses exactly `jumps` strictly-backward compression pointers.
+	let qdCount = jumps + 1
+	let buf = HexToBytes("1234 8180")
+	buf.Push(((qdCount >> 8) & 0xFF) as U8)
+	buf.Push((qdCount & 0xFF) as U8)
+	buf.Push(0u8)
+	buf.Push(0u8)
+	buf.Push(0u8)
+	buf.Push(0u8)
+	buf.Push(0u8)
+	buf.Push(0u8)
+	// Question 1 at offset 12: 01 'a' 00 + QTYPE(1) + QCLASS(1) (7 bytes, next at 19).
+	var prevNameOff: I64 = 12
 	buf.Push(1u8)
 	buf.Push(b'a')
 	buf.Push(0u8)
@@ -518,6 +526,18 @@ fun MakePointerChain(jumps: I64) -> List[U8] {
 	buf.Push(1u8)
 	buf.Push(0u8)
 	buf.Push(1u8)
+	var i: I64 = 0
+	for i < jumps {
+		let curNameOff = buf.Len()
+		buf.Push((0xC0 | ((prevNameOff >> 8) & 0x3F)) as U8)
+		buf.Push((prevNameOff & 0xFF) as U8)
+		buf.Push(0u8)
+		buf.Push(1u8)
+		buf.Push(0u8)
+		buf.Push(1u8)
+		prevNameOff = curNameOff
+		i += 1
+	}
 	buf
 }
 

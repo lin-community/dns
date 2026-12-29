@@ -18,10 +18,8 @@ fun DecodeNameAt(data: Slice[U8], start: I64, limits: DnsLimits) -> DecodedName 
 	var jumps: I64 = 0
 	var wireLen: I64 = 0
 	var labelCount: I64 = 0
-	// Track visited jump offsets on stack (16 allowed jumps + start = 17; fall back to cap for larger limits).
-	var visited = Array[I64, 32].Zero()
-	var visitedLen: I64 = 1
-	visited[0] = start
+	// RFC 1035 §4.1.4: compression pointers must strictly reference prior occurrences (< maxAllowedTarget).
+	var maxAllowedTarget = start
 	let sb = StringBuilder.New()
 
 	for {
@@ -54,21 +52,14 @@ fun DecodeNameAt(data: Slice[U8], start: I64, limits: DnsLimits) -> DecodedName 
 			if target == cur {
 				return .Err(ErrPointerLoop("self-referential compression pointer"))
 			}
-			var vi: I64 = 0
-			for vi < visitedLen {
-				if visited[vi] == target {
-					return .Err(ErrPointerLoop("compression pointer cycle detected"))
-				}
-				vi += 1
+			if target >= maxAllowedTarget {
+				return .Err(ErrPointerLoop("forward or cyclic compression pointer violates RFC 1035 §4.1.4"))
 			}
 			jumps += 1
 			if jumps > limits.maxPointerJumps {
 				return .Err(ErrPointerLoop("compression pointer jump limit exceeded"))
 			}
-			if visitedLen < 32 {
-				visited[visitedLen] = target
-				visitedLen += 1
-			}
+			maxAllowedTarget = target
 			if !jumped {
 				nextPos = cur + 2
 				jumped = true
@@ -249,6 +240,12 @@ pub fun DecodeMessageWithLimits(data: Slice[U8], limits: DnsLimits) -> DnsMessag
 	let totalCount = qdCount + anCount + nsCount + arCount
 	if totalCount > limits.maxRecords {
 		return .Err(ErrLimitExceeded("DNS message record count exceeds maxRecords"))
+	}
+	// Pre-allocation wire-size feasibility check: each Question requires >= 5 bytes and each RR >= 11 bytes.
+	let remainingWire = data.Len() - DNS_HEADER_LEN
+	let minRequiredWire = qdCount * 5 + (anCount + nsCount + arCount) * 11
+	if minRequiredWire > remainingWire {
+		return .Err(ErrTruncated("DNS header record counts exceed packet size"))
 	}
 	let questions = List[DnsQuestion].WithCapacity(qdCount)
 	let answers = List[DnsRecord].WithCapacity(anCount)

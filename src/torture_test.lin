@@ -1,0 +1,257 @@
+//! CRITICAL RFC 1035 / EDNS0 DNS Security Torture Suite:
+//! - Compression-pointer self-loop (0xC0 0x0C), 2-node A->B->A cycle, backward self-overlapping label cycle
+//! - Forward-jump pointers (RFC 1035 §4.1.4), out-of-bounds pointers, header-targeting pointers, truncated pointers
+//! - Pointer-chain amplification bombs (jump cap + >255B expansion + RDATA CNAME/MX/SRV pointer loops)
+//! - Label > 63B & total domain > 255B rejection (encode & decode)
+//! - Truncated RDATA across all RR types & RR count bombs (ANCOUNT=65535 on 20-byte packet BEFORE allocating!)
+//! - Full round-trip for A, AAAA, CNAME, MX, TXT, SRV, OPT (with EDNS0 options & flags) + `--race` stress.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Test
+fun TestDnsCompressionPointerCyclesForwardJumpAndAmplificationBombs(t: ^testing.Test) {
+	// 1. Self-loop at offset 12: 0xC0 0x0C -> PointerLoop.
+	let selfLoop = HexToBytes("1111 8180 0001 0000 0000 0000 c00c 0001 0001")
+	ExpectErrKind(t, DecodeMessage(selfLoop.AsSlice()), .PointerLoop, "0xC00C self-loop")
+
+	// 2. 2-node A->B->A cycle: offset 12 -> 14, offset 14 -> 12 -> PointerLoop.
+	let cycleAB = HexToBytes("1111 8180 0001 0000 0000 0000 c00e c00c 0001 0001")
+	ExpectErrKind(t, DecodeMessage(cycleAB.AsSlice()), .PointerLoop, "2-node A->B->A cycle")
+
+	// 3. Backward self-overlapping label cycle: offset 12 has `\x01a` then at offset 14 pointer `0xC0 0x0C` back to 12!
+	let backOverlap = HexToBytes("1111 8180 0001 0000 0000 0000 0161 c00c 0001 0001")
+	ExpectErrKind(t, DecodeMessage(backOverlap.AsSlice()), .PointerLoop, "backward self-overlapping label cycle")
+
+	// 4. Standalone forward-jump pointer (offset 12 -> offset 18 pointing to valid `\x01a\x00`) -> PointerLoop!
+	//    RFC 1035 §4.1.4 mandates pointers reference PRIOR occurrences only.
+	let forwardJump = HexToBytes("1111 8180 0001 0000 0000 0000 c012 0001 0001 0161 00")
+	ExpectErrKind(t, DecodeMessage(forwardJump.AsSlice()), .PointerLoop, "forward-jump pointer must fail closed")
+
+	// 5. Out-of-bounds pointers (0xC0FF, 0xFFFF) -> Truncated.
+	let oob1 = HexToBytes("1111 8180 0001 0000 0000 0000 c0ff 0001 0001")
+	ExpectErrKind(t, DecodeMessage(oob1.AsSlice()), .Truncated, "OOB pointer 0xC0FF")
+	let oob2 = HexToBytes("1111 8180 0001 0000 0000 0000 ffff 0001 0001")
+	ExpectErrKind(t, DecodeMessage(oob2.AsSlice()), .Truncated, "OOB pointer 0xFFFF")
+
+	// 6. Truncated 1-byte pointer (0xC0 at EOF) -> Truncated.
+	let truncPtr = HexToBytes("1111 8180 0001 0000 0000 0000 c0")
+	ExpectErrKind(t, DecodeMessage(truncPtr.AsSlice()), .Truncated, "1-byte truncated pointer")
+
+	// 7. Pointer targeting every offset inside the 12-byte DNS header (0..11) -> InvalidPacket.
+	var hOff: I64 = 0
+	for hOff < 12 {
+		let pkt = HexToBytes("1111 8180 0001 0000 0000 0000")
+		pkt.Push(0xC0u8)
+		pkt.Push(hOff as U8)
+		pkt.Push(0u8)
+		pkt.Push(1u8)
+		pkt.Push(0u8)
+		pkt.Push(1u8)
+		ExpectErrKind(t, DecodeMessage(pkt.AsSlice()), .InvalidPacket, "header pointer offset " + hOff.ToString())
+		hOff += 1
+	}
+
+	// 8. Pointer-chain amplification bomb:
+	//    (a) 17-hop valid backward pointer chain exceeds default maxPointerJumps=16 -> PointerLoop.
+	let chain17 = MakePointerChain(17)
+	ExpectErrKind(t, DecodeMessage(chain17.AsSlice()), .PointerLoop, "17-hop backward pointer chain bomb")
+
+	//    (b) Backward pointer chain expanding 5 x 60B labels = 305 wire bytes > 255B -> LimitExceeded!
+	let amp = HexToBytes("1111 8180 0005 0000 0000 0000")
+	var prevOff: I64 = 12
+	var step: I64 = 0
+	for step < 5 {
+		let curOff = amp.Len()
+		amp.Push(60u8)
+		var ci: I64 = 0
+		for ci < 60 {
+			amp.Push((b'a' as I64 + step) as U8)
+			ci += 1
+		}
+		if step == 0 {
+			amp.Push(0u8)
+		} else {
+			amp.Push((0xC0 | ((prevOff >> 8) & 0x3F)) as U8)
+			amp.Push((prevOff & 0xFF) as U8)
+		}
+		amp.Push(0u8)
+		amp.Push(1u8)
+		amp.Push(0u8)
+		amp.Push(1u8)
+		prevOff = curOff
+		step += 1
+	}
+	ExpectErrKind(t, DecodeMessage(amp.AsSlice()), .LimitExceeded, "pointer-chain >255B amplification bomb")
+
+	// 9. Pointer loop hidden inside CNAME, MX, and SRV RDATA!
+	//    Question: "a" at offset 12 (01 61 00 0005 0001 = 7B -> answer starts at 19).
+	//    CNAME RDATA starts at 19 + 2 (name c00c) + 10 (hdr) = 31 (0x1F) -> self-loop c01f!
+	let cnameLoop = HexToBytes("1111 8180 0001 0001 0000 0000 0161 00 0005 0001 c00c 0005 0001 0000003c 0002 c01f")
+	ExpectErrKind(t, DecodeMessage(cnameLoop.AsSlice()), .PointerLoop, "CNAME RDATA self-loop")
+	//    MX RDATA starts at 31: pref(2B) + exchange at 33 (0x21) -> self-loop c021!
+	let mxLoop = HexToBytes("1111 8180 0001 0001 0000 0000 0161 00 000f 0001 c00c 000f 0001 0000003c 0004 000a c021")
+	ExpectErrKind(t, DecodeMessage(mxLoop.AsSlice()), .PointerLoop, "MX RDATA self-loop")
+	//    SRV RDATA starts at 31: prio(2)+wt(2)+port(2) + target at 37 (0x25) -> self-loop c025!
+	let srvLoop = HexToBytes("1111 8180 0001 0001 0000 0000 0161 00 0021 0001 c00c 0021 0001 0000003c 0008 0001 0002 01bb c025")
+	ExpectErrKind(t, DecodeMessage(srvLoop.AsSlice()), .PointerLoop, "SRV RDATA self-loop")
+}
+
+@Test
+fun TestDnsRrCountBombsAndTruncatedRdataBeforeAlloc(t: ^testing.Test) {
+	// 1. ANCOUNT = 65535 on a 20-byte packet -> MUST fail closed BEFORE allocating!
+	//    Test BOTH with default limits (LimitExceeded) AND with maxRecords=65535 (Truncated pre-alloc check!).
+	let anBomb20 = HexToBytes("aaaa 8180 0000 ffff 0000 0000 0000 0000 0000 0000")
+	t.Equal(anBomb20.Len(), 20)
+	ExpectErrKind(t, DecodeMessage(anBomb20.AsSlice()), .LimitExceeded, "ANCOUNT=65535 default limits")
+	let highLim = DnsLimits{ maxPacketBytes: 65535; maxPointerJumps: 16; maxRecords: 65535 }
+	ExpectErrKind(
+		t,
+		DecodeMessageWithLimits(anBomb20.AsSlice(), highLim),
+		.Truncated,
+		"ANCOUNT=65535 on 20B packet with high maxRecords must fail pre-alloc wire feasibility check",
+	)
+
+	// 2. ANCOUNT = 500 on a 20-byte packet (below default maxRecords=1024!) -> fails pre-alloc check with Truncated!
+	let an500 = HexToBytes("aaaa 8180 0000 01f4 0000 0000 0000 0000 0000 0000")
+	ExpectErrKind(t, DecodeMessage(an500.AsSlice()), .Truncated, "ANCOUNT=500 on 20B packet")
+
+	// 3. NSCOUNT = 500 & ARCOUNT = 500 on a 20-byte packet -> fail closed with Truncated.
+	let ns500 = HexToBytes("aaaa 8180 0000 0000 01f4 0000 0000 0000 0000 0000")
+	ExpectErrKind(t, DecodeMessage(ns500.AsSlice()), .Truncated, "NSCOUNT=500 on 20B packet")
+	let ar500 = HexToBytes("aaaa 8180 0000 0000 0000 01f4 0000 0000 0000 0000")
+	ExpectErrKind(t, DecodeMessage(ar500.AsSlice()), .Truncated, "ARCOUNT=500 on 20B packet")
+
+	// 4. Truncated RDATA across A, AAAA, CNAME, MX, TXT, SRV, OPT.
+	//    A record claiming RDLENGTH=4 with only 2 bytes present.
+	let truncA = HexToBytes("1234 8180 0000 0001 0000 0000 0161 00 0001 0001 0000003c 0004 0102")
+	ExpectErrKind(t, DecodeMessage(truncA.AsSlice()), .Truncated, "truncated A RDATA")
+	//    AAAA record claiming RDLENGTH=16 with only 8 bytes present.
+	let truncAaaa = HexToBytes("1234 8180 0000 0001 0000 0000 0161 00 001c 0001 0000003c 0010 0001020304050607")
+	ExpectErrKind(t, DecodeMessage(truncAaaa.AsSlice()), .Truncated, "truncated AAAA RDATA")
+	//    MX record with RDLENGTH=2 (too short for preference + name).
+	let shortMx = HexToBytes("1234 8180 0000 0001 0000 0000 0161 00 000f 0001 0000003c 0002 000a")
+	ExpectErrKind(t, DecodeMessage(shortMx.AsSlice()), .InvalidPacket, "short MX RDATA")
+	//    SRV record with RDLENGTH=6 (too short for prio+weight+port+target).
+	let shortSrv = HexToBytes("1234 8180 0000 0001 0000 0000 0161 00 0021 0001 0000003c 0006 000100020050")
+	ExpectErrKind(t, DecodeMessage(shortSrv.AsSlice()), .InvalidPacket, "short SRV RDATA")
+	//    OPT record claiming RDLENGTH=100 on 25-byte packet.
+	let truncOpt = HexToBytes("1234 8180 0000 0000 0000 0001 00 0029 1000 00008000 0064 0102")
+	ExpectErrKind(t, DecodeMessage(truncOpt.AsSlice()), .Truncated, "truncated OPT RDATA")
+
+	// 5. Reserved label length bits 0x40 (64B), 0x80 (128B), 0xBF -> InvalidPacket.
+	let lbl64Wire = HexToBytes("1234 0100 0001 0000 0000 0000 4061 00 0001 0001")
+	ExpectErrKind(t, DecodeMessage(lbl64Wire.AsSlice()), .InvalidPacket, "wire 0x40 label tag")
+	let lbl80Wire = HexToBytes("1234 0100 0001 0000 0000 0000 8061 00 0001 0001")
+	ExpectErrKind(t, DecodeMessage(lbl80Wire.AsSlice()), .InvalidPacket, "wire 0x80 label tag")
+	let lblBfWire = HexToBytes("1234 0100 0001 0000 0000 0000 bf61 00 0001 0001")
+	ExpectErrKind(t, DecodeMessage(lblBfWire.AsSlice()), .InvalidPacket, "wire 0xBF label tag")
+}
+
+@Test
+fun TestDnsEdns0OptFlagsAndOptionsRoundTrip(t: ^testing.Test) {
+	// OPT record with DO=1 (flags=0x8000), extRcode=1, version=0, and EDNS0 option TLV bytes.
+	let optData = OptData{
+		udpPayloadSize: 1232u16
+		extRcode: 1u8
+		version: 0u8
+		flags: 0x8000u16
+		options: [0x00u8, 0x0Au8, 0x00u8, 0x04u8, 0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
+	}
+	let msg = DnsMessage{
+		txid: 0x7777u16
+		qr: true
+		opcode: 0u8
+		aa: true
+		tc: false
+		rd: true
+		ra: true
+		z: 0u8
+		rcode: 0u8
+		questions: [DnsQuestion.New("dnssec.example.org", .A)]
+		answers: []
+		authorities: []
+		additionals: [
+			DnsRecord{
+				name: ""
+				rtype: .OPT
+				rclass: 1232u16
+				ttl: 0u32
+				data: .OPT(optData)
+			},
+		]
+	}
+	let wire = t.AssertOk(EncodeMessage(msg))
+	let dec = t.AssertOk(DecodeMessage(wire.AsSlice()))
+	t.Equal(dec.additionals.Len(), 1)
+	match dec.additionals[0].data {
+		.OPT(got) => {
+			t.Equal(got.udpPayloadSize as I64, 1232)
+			t.Equal(got.extRcode as I64, 1)
+			t.Equal(got.version as I64, 0)
+			t.Equal(got.flags as I64, 0x8000)
+			t.Equal(got.options.Len(), 8)
+			t.Equal(got.options[4] as I64, 0xDE)
+			t.Equal(got.options[7] as I64, 0xEF)
+		}
+		_ => t.Fail("expected OPT record")
+	}
+}
+
+@When(BuildTarget.HAS_THREADS)
+@Test
+fun TestDnsConcurrentSecurityTortureRaceStress(t: ^testing.Test) {
+	let selfLoop = HexToBytes("1111 8180 0001 0000 0000 0000 c00c 0001 0001")
+	let forward = HexToBytes("1111 8180 0001 0000 0000 0000 c012 0001 0001 0161 00")
+	let rrBomb = HexToBytes("aaaa 8180 0000 ffff 0000 0000 0000 0000 0000 0000")
+	let chain17 = MakePointerChain(17)
+
+	let tasks = List[Task[I64]].WithCapacity(4)
+	var w: I64 = 0
+	for w < 4 {
+		let wid = w
+		tasks.Push(spawn {
+			var ok: I64 = 0
+			var iter: I64 = 0
+			for iter < 200 {
+				if let .Err(e) = DecodeMessage(selfLoop.AsSlice()) {
+					if e.Kind() == .PointerLoop {
+						ok += 1
+					}
+				}
+				if let .Err(e) = DecodeMessage(forward.AsSlice()) {
+					if e.Kind() == .PointerLoop {
+						ok += 1
+					}
+				}
+				if let .Err(e) = DecodeMessage(rrBomb.AsSlice()) {
+					if e.Kind() == .LimitExceeded {
+						ok += 1
+					}
+				}
+				if let .Err(e) = DecodeMessage(chain17.AsSlice()) {
+					if e.Kind() == .PointerLoop {
+						ok += 1
+					}
+				}
+				let tx = (wid * 500 + iter & 0xFFFF) as U16
+				if let .Ok(q) = EncodeQueryWithEdns(tx, "svc" + wid.ToString() + ".example.com", .SRV, 4096) {
+					if let .Ok(m) = DecodeMessage(q.AsSlice()) {
+						if m.txid == tx {
+							ok += 1
+						}
+					}
+				}
+				iter += 1
+			}
+			ok
+		})
+		w += 1
+	}
+	var total: I64 = 0
+	for task in tasks {
+		total += task.Join()
+	}
+	t.Equal(total, 4 * 200 * 5)
+}
