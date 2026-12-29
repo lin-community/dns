@@ -559,17 +559,14 @@ fun MapTlsError(msg: String) -> DnsError {
 
 fun ReadTcpExact(var tcp: net.TcpStream, n: I64) -> List[U8] ! DnsError {
 	let out = List[U8].WithCapacity(n)
-	let chunk = List[U8].WithCapacity(if n > 4096 { 4096 } else { n })
 	for out.Len() < n {
 		let need = n - out.Len()
 		let ask = if need > 4096 { 4096 } else { need }
-		chunk.Clear()
-		match tcp.Read(chunk, ask) {
+		match tcp.Read(out, ask) {
 			.Ok(got) => {
 				if got == 0 {
 					return .Err(ErrTruncated("unexpected EOF reading TCP DNS message"))
 				}
-				out.AppendSlice(chunk.AsSlice())
 			}
 			.Err(e) => return .Err(MapIoError("tcp read failed", e))
 		}
@@ -705,6 +702,8 @@ pub struct DnsUdpServer {
 	maxPacketBytes: I64
 	rxBufs: List[List[U8]]
 	rxMeta: List[net.UdpRecvMeta]
+	txBufs: List[List[U8]] = []
+	txDgrams: List[net.UdpDatagram] = []
 }
 
 def DnsUdpServer {
@@ -726,9 +725,11 @@ def DnsUdpServer {
 			DEFAULT_UDP_RECV_BUF
 		}
 		let rxBufs = List[List[U8]].WithCapacity(effBatch)
+		let txBufs = List[List[U8]].WithCapacity(effBatch)
 		var i: I64 = 0
 		for i < effBatch {
 			rxBufs.Push(List[U8].WithCapacity(maxPkt))
+			txBufs.Push(List[U8].WithCapacity(512))
 			i += 1
 		}
 		.Ok(DnsUdpServer{
@@ -738,6 +739,8 @@ def DnsUdpServer {
 			maxPacketBytes: maxPkt
 			rxBufs: rxBufs
 			rxMeta: List[net.UdpRecvMeta].WithCapacity(effBatch)
+			txBufs: txBufs
+			txDgrams: List[net.UdpDatagram].WithCapacity(effBatch)
 		})
 	}
 
@@ -790,33 +793,32 @@ def DnsUdpServer {
 		if got <= 0 {
 			return .Ok(0)
 		}
-		let replyWires = List[List[U8]].WithCapacity(got)
-		let replyAddrs = List[net.SocketAddr].WithCapacity(got)
+		self.txDgrams.Clear()
+		var outIdx: I64 = 0
 		var handled: I64 = 0
 		var j: I64 = 0
 		for j < got && j < self.rxMeta.Len() {
 			if let .Ok(req) = DecodeMessageWithLimits(self.rxBufs[j].AsSlice(), self.limits) {
 				handled += 1
 				if let .Some(resp) = handler(req) {
-					if let .Ok(wire) = EncodeMessage(resp) {
-						replyWires.Push(wire)
-						replyAddrs.Push(self.rxMeta[j].from)
+					if outIdx >= self.txBufs.Len() {
+						self.txBufs.Push(List[U8].WithCapacity(512))
+					}
+					let txBuf = self.txBufs[outIdx]
+					txBuf.Clear()
+					if let .Ok(_) = EncodeMessageCompressedInto(resp, self.limits, txBuf) {
+						self.txDgrams.Push(net.UdpDatagram{ data: txBuf.AsSlice(); addr: self.rxMeta[j].from })
+						outIdx += 1
 					}
 				}
 			}
 			j += 1
 		}
-		let totalOut = replyWires.Len()
+		let totalOut = self.txDgrams.Len()
 		if totalOut > 0 {
-			let dgrams = List[net.UdpDatagram].WithCapacity(totalOut)
-			var ri: I64 = 0
-			for ri < totalOut {
-				dgrams.Push(net.UdpDatagram{ data: replyWires[ri].AsSlice(); addr: replyAddrs[ri] })
-				ri += 1
-			}
 			var sent: I64 = 0
 			for sent < totalOut {
-				match self.sock.SendToBatch(dgrams.AsSlice()[sent..totalOut]) {
+				match self.sock.SendToBatch(self.txDgrams.AsSlice()[sent..totalOut]) {
 					.Ok(n) => {
 						if n <= 0 {
 							break

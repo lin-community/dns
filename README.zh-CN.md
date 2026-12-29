@@ -71,8 +71,8 @@ let dohResp = try dotClient.QueryDoh("https://dns.example.com/dns-query", "examp
 
 - **错误**：`DnsErrorKind { InvalidPacket; PointerLoop; TxidMismatch; Truncated; LimitExceeded; Timeout; Network; Tls }`、`DnsError`
 - **类型**：`DNS_CLASS_IN`、`DnsLimits`、`RecordType`、`MxData`、`SrvData`、`OptData`、`RecordData`、`DnsQuestion`、`DnsRecord`、`DnsMessage`、`NormalizeDnsName`、`FormatIpv4`、`FormatIpv6`
-- **编解码**：`EncodeName`、`EncodeQuery`、`EncodeQueryWithEdns`、`EncodeMessage`、`EncodeMessageWithLimits`、`DecodeMessage`、`DecodeMessageWithLimits`、`ValidateResponse`、`FrameTcpMessage`、`DecodeTcpLength`
-- **客户端**（`HAS_NET`）：`DnsClientOptions`、`DnsClient`（`New`、`NewWithOptions`、`NewWithTls`、`WithTlsConfig`、`WithLimits`、`QueryUdp`、`QueryUdpWithTxid`、`QueryTcp`、`QueryTcpWithTxid`、`QueryDot`、`QueryDotWithTxid`、`QueryDoh`、`QueryDohWithTxid`）
+- **编解码**：`DnsHeader`、`DecodeHeader`、`EncodeName`、`EncodeQuery`、`EncodeQueryWithEdns`、`EncodeQueryInto`、`EncodeMessage`、`EncodeMessageWithLimits`、`EncodeMessageInto`、`EncodeMessageCompressedInto`、`DecodeNameInto`、`DecodeMessage`、`DecodeMessageWithLimits`、`ValidateResponse`、`FrameTcpMessage`、`DecodeTcpLength`
+- **客户端与批量 UDP 服务端**（`HAS_NET`）：`DnsClientOptions`、`DnsClient`（`New`、`NewWithOptions`、`NewWithTls`、`WithTlsConfig`、`WithLimits`、`QueryUdp`、`QueryUdpWithTxid`、`QueryUdpBatch`、`QueryTcp`、`QueryTcpWithTxid`、`QueryDot`、`QueryDotWithTxid`、`QueryDoh`、`QueryDohWithTxid`）、`DnsUdpBatchQuery`、`DnsBatchResult`、`DnsUdpServer`
 
 ## 测试与验证
 
@@ -87,24 +87,29 @@ lin test --no-cache --race -v .
 lin bench . --samples 5 --time 200ms
 ```
 
-## 性能基线（Performance Baselines）
+## 性能基线（`0.1.4` → `0.1.5`）
 
-在 `aarch64-macos` 上使用 [Lin](https://github.com/linlang-dev/lin) `0.20.2` 执行 `lin bench . --samples 5 --time 200ms` 实测：
+在 Apple M6（`aarch64-macos`）上使用 [Lin](https://github.com/linlang-dev/lin) `0.22.0-rc.1` 执行 `lin bench . --samples 5 --time 200ms` 实测：
 
-| Benchmark | Median | B/op | allocs/op |
-| --- | ---: | ---: | ---: |
-| `BenchEncodeQuery` | 4.8 us | 112 B | 2 |
-| `BenchDecodeAResponse` | 15.2 us | 415 B | 10 |
-| `BenchDecodeSrvResponse` | 15.2 us | 481 B | 12 |
-| `BenchDecodeCompressedName` | 9.6 us | 289 B | 7 |
+| 基准项 | `0.1.4` 基线 | `0.1.5` | 吞吐（`0.1.5`） | 分配（`0.1.5`） | 加速比 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `BenchEncodeQueryInto` 对比 `BenchEncodeQuery` | 592.6 ns（2 allocs） | **119.8 ns** | — | **0 B / 0** | **4.95×** |
+| `BenchEncodeQuery` | 592.6 ns | **356.6 ns** | — | 92 B / 2 | **1.66×** |
+| `BenchDecodeSrvResponse` | 1.6 us（9 allocs） | **1.1 us** | — | 334 B / 8 | **1.45×** |
+| `BenchDecodeAResponse` | 1.3 us（8 allocs） | **976.2 ns** | — | 304 B / 7 | **1.33×** |
+| `BenchDecodeNameInto` | — | **161.9 ns** | **382.9 MB/s** | **0 B / 0** | 零分配 |
+| `BenchDecodeHeader` | — | **15.8 ns** | **726.3 MB/s** | **0 B / 0** | 零分配 |
+| `BenchValidateResponse` | — | **44.9 ns** | — | **0 B / 0** | 零分配 |
+| `BenchEncodeMessageCompressedInto` | — | **2.4 us** | **36.0 MB/s** | **0 B / 0** | 零分配 |
+| `BenchDecodeCompressedName`（8 跳后向指针） | — | **2.4 us** | **34.2 MB/s** | 688 B / 14 | RFC 1035 §4.1.4 |
 
-> 所有基准测试均保留完整的压缩指针环检测与长度/预算校验，并轮转多组确定性样本。共享宿主机的中位数耗时可能随调度负载波动。
+> 所有基准测试均保留完整的 RFC 1035 §4.1.4 严格后向压缩指针环检测与长度/预算校验，并轮转多组确定性样本。共享宿主机的中位数耗时可能随调度负载波动。
 
 ## 已知限制（Known Limitations）
 
 - **不支持 DNSSEC 与 mDNS**：不包含 DNSSEC（`RRSIG`/`DNSKEY`/`DS`）签名验证，也不支持 mDNS/LLMNR 组播发现。
-- **不包含递归解析器或权威服务端**：仅提供存根客户端与 Sans-IO 报文编解码。
-- **出站编码未压缩**：`EncodeMessage` 输出未压缩域名以保证简单性与确定性；解码端完整支持 RFC 1035 压缩指针。
+- **不包含递归解析器或权威服务端**：仅提供存根客户端、批量 UDP 服务端辅助（`DnsUdpServer`）与 Sans-IO 报文编解码。
+- **出站压缩**：`EncodeMessage` / `EncodeMessageInto` 输出未压缩域名以保证简单性与确定性；需要 RFC 1035 §4.1.4 出站后向指针压缩时请使用 `EncodeMessageCompressedInto`（`DnsUdpServer.ServeBatch` 已默认启用）。解码端完整支持 RFC 1035 压缩指针。
 - **DoH 传输**：通过 `lin-community/tls` 发送 HTTP/1.1 `POST application/dns-message`；暂不支持 `GET` 参数形式与 HTTP/2、HTTP/3 连接复用。
 - **Windows 系统根证书库**：在 Windows 上 `lin-community/tls` 不会自动加载 CryptoAPI 证书库，请通过 `tlsCfg.AddRootCaPem(...)` 显式导入 PEM 证书束。
 

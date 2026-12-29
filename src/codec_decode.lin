@@ -1,13 +1,43 @@
 //! Pure Sans-IO RFC 1035 DNS wire decoder with strict compression pointer loop detection.
 
+/// Parsed 12-byte RFC 1035 DNS header (zero heap allocations).
+pub struct DnsHeader {
+	pub txid: U16
+	pub flags: U16
+	pub qdCount: U16
+	pub anCount: U16
+	pub nsCount: U16
+	pub arCount: U16
+}
+
+/// Decodes the 12-byte RFC 1035 DNS header from `data` with zero heap allocations.
+@Inline
+pub fun DecodeHeader(data: Slice[U8]) -> DnsHeader ! DnsError {
+	if data.Len() < DNS_HEADER_LEN {
+		return .Err(ErrTruncated("DNS packet shorter than 12-byte header"))
+	}
+	.Ok(DnsHeader{
+		txid: ReadU16Be(data, 0)
+		flags: ReadU16Be(data, 2)
+		qdCount: ReadU16Be(data, 4)
+		anCount: ReadU16Be(data, 6)
+		nsCount: ReadU16Be(data, 8)
+		arCount: ReadU16Be(data, 10)
+	})
+}
+
 struct DecodedName {
 	name: String
 	nextPos: I64
 }
 
-/// Decodes an RFC 1035 domain name starting at `start`, enforcing loop detection, `maxPointerJumps`,
-/// label length `<= 63 B`, and total wire length `<= 255 B`.
-fun DecodeNameAt(data: Slice[U8], start: I64, limits: DnsLimits) -> DecodedName ! DnsError {
+/// Decodes an RFC 1035 domain name starting at `start` into reusable buffer `out` (appending ASCII
+/// dot-separated label bytes with zero heap allocations when `out` has capacity `>= 255`).
+///
+/// Enforces strict RFC 1035 §4.1.4 backward-only compression pointers, `maxPointerJumps`,
+/// label length `<= 63 B`, and total wire length `<= 255 B`. Returns the wire offset immediately
+/// following the encoded name (or its first compression pointer).
+pub fun DecodeNameInto(data: Slice[U8], start: I64, limits: DnsLimits, out: List[U8]) -> I64 ! DnsError {
 	let totalLen = data.Len()
 	if start < 0 || start >= totalLen {
 		return .Err(ErrTruncated("domain name offset out of range"))
@@ -17,10 +47,10 @@ fun DecodeNameAt(data: Slice[U8], start: I64, limits: DnsLimits) -> DecodedName 
 	var jumped = false
 	var jumps: I64 = 0
 	var wireLen: I64 = 0
-	var labelCount: I64 = 0
+	var outLen: I64 = 0
 	// RFC 1035 §4.1.4: compression pointers must strictly reference prior occurrences (< maxAllowedTarget).
 	var maxAllowedTarget = start
-	let sb = StringBuilder.New()
+	var scratch = Array[U8, 256].Zero()
 
 	for {
 		if cur >= totalLen {
@@ -36,7 +66,10 @@ fun DecodeNameAt(data: Slice[U8], start: I64, limits: DnsLimits) -> DecodedName 
 			if !jumped {
 				nextPos = cur + 1
 			}
-			return .Ok(DecodedName{ name: sb.Build(); nextPos: nextPos })
+			if outLen > 0 {
+				out.AppendSlice(scratch.AsSlice()[0..outLen])
+			}
+			return .Ok(nextPos)
 		}
 		if tag == 0xC0u8 {
 			if totalLen - cur < 2 {
@@ -83,11 +116,115 @@ fun DecodeNameAt(data: Slice[U8], start: I64, limits: DnsLimits) -> DecodedName 
 		if wireLen + 1 > MAX_DNS_NAME_WIRE_LEN {
 			return .Err(ErrLimitExceeded("decoded domain name exceeds 255 wire bytes"))
 		}
-		if labelCount > 0 {
-			sb.AppendByte(b'.')
+		if outLen > 0 {
+			scratch[outLen] = b'.'
+			outLen += 1
 		}
-		sb.AppendSlice(data[labelStart..labelEnd])
-		labelCount += 1
+		var k: I64 = 0
+		for k < labelLen {
+			scratch[outLen + k] = data[labelStart + k]
+			k += 1
+		}
+		outLen += labelLen
+		cur = labelEnd
+	}
+	.Err(ErrInvalidPacket("unreachable"))
+}
+
+/// Decodes an RFC 1035 domain name starting at `start` using a stack-allocated 256-byte scratch
+/// buffer (single `String` allocation, zero `StringBuilder` overhead), enforcing loop detection,
+/// `maxPointerJumps`, label length `<= 63 B`, and total wire length `<= 255 B`.
+fun DecodeNameAt(data: Slice[U8], start: I64, limits: DnsLimits) -> DecodedName ! DnsError {
+	let totalLen = data.Len()
+	if start < 0 || start >= totalLen {
+		return .Err(ErrTruncated("domain name offset out of range"))
+	}
+	var cur = start
+	var nextPos = start
+	var jumped = false
+	var jumps: I64 = 0
+	var wireLen: I64 = 0
+	var outLen: I64 = 0
+	// RFC 1035 §4.1.4: compression pointers must strictly reference prior occurrences (< maxAllowedTarget).
+	var maxAllowedTarget = start
+	var scratch = Array[U8, 256].Zero()
+
+	for {
+		if cur >= totalLen {
+			return .Err(ErrTruncated("truncated domain name"))
+		}
+		let b = data[cur]
+		let tag = b & 0xC0u8
+		if b == 0u8 {
+			wireLen += 1
+			if wireLen > MAX_DNS_NAME_WIRE_LEN {
+				return .Err(ErrLimitExceeded("decoded domain name exceeds 255 wire bytes"))
+			}
+			if !jumped {
+				nextPos = cur + 1
+			}
+			let name = if outLen == 0 {
+				""
+			} else {
+				String.FromBytes(scratch.AsSlice()[0..outLen])
+			}
+			return .Ok(DecodedName{ name: name; nextPos: nextPos })
+		}
+		if tag == 0xC0u8 {
+			if totalLen - cur < 2 {
+				return .Err(ErrTruncated("truncated compression pointer"))
+			}
+			let target = (((b & 0x3Fu8) as I64) << 8) | (data[cur + 1] as I64)
+			if target < DNS_HEADER_LEN {
+				return .Err(ErrInvalidPacket("compression pointer targets DNS header"))
+			}
+			if target >= totalLen {
+				return .Err(ErrTruncated("compression pointer target out of range"))
+			}
+			if target == cur {
+				return .Err(ErrPointerLoop("self-referential compression pointer"))
+			}
+			if target >= maxAllowedTarget {
+				return .Err(ErrPointerLoop("forward or cyclic compression pointer violates RFC 1035 §4.1.4"))
+			}
+			jumps += 1
+			if jumps > limits.maxPointerJumps {
+				return .Err(ErrPointerLoop("compression pointer jump limit exceeded"))
+			}
+			maxAllowedTarget = target
+			if !jumped {
+				nextPos = cur + 2
+				jumped = true
+			}
+			cur = target
+			continue
+		}
+		if tag != 0u8 {
+			return .Err(ErrInvalidPacket("invalid reserved DNS label type bits"))
+		}
+		let labelLen = b as I64
+		if labelLen > MAX_DNS_LABEL_LEN {
+			return .Err(ErrLimitExceeded("decoded domain label exceeds 63 bytes"))
+		}
+		let labelStart = cur + 1
+		if labelLen > totalLen - labelStart {
+			return .Err(ErrTruncated("truncated domain label"))
+		}
+		let labelEnd = labelStart + labelLen
+		wireLen += 1 + labelLen
+		if wireLen + 1 > MAX_DNS_NAME_WIRE_LEN {
+			return .Err(ErrLimitExceeded("decoded domain name exceeds 255 wire bytes"))
+		}
+		if outLen > 0 {
+			scratch[outLen] = b'.'
+			outLen += 1
+		}
+		var k: I64 = 0
+		for k < labelLen {
+			scratch[outLen + k] = data[labelStart + k]
+			k += 1
+		}
+		outLen += labelLen
 		cur = labelEnd
 	}
 	.Err(ErrInvalidPacket("unreachable"))
@@ -252,10 +389,16 @@ pub fun DecodeMessageWithLimits(data: Slice[U8], limits: DnsLimits) -> DnsMessag
 	let authorities = List[DnsRecord].WithCapacity(nsCount)
 	let additionals = List[DnsRecord].WithCapacity(arCount)
 
+	let hasQ0Name = qdCount >= 1
+	var q0Name = ""
+
 	var pos: I64 = DNS_HEADER_LEN
 	var qi: I64 = 0
 	for qi < qdCount {
 		let d = try DecodeNameAt(data, pos, limits)
+		if qi == 0 {
+			q0Name = d.name
+		}
 		pos = d.nextPos
 		if data.Len() - pos < 4 {
 			return .Err(ErrTruncated("truncated DNS question"))
@@ -278,8 +421,18 @@ pub fun DecodeMessageWithLimits(data: Slice[U8], limits: DnsLimits) -> DnsMessag
 		}
 		var ri: I64 = 0
 		for ri < count {
-			let d = try DecodeNameAt(data, pos, limits)
-			pos = d.nextPos
+			// Fast path: 0xC0 0x0C pointer to question[0] at offset 12 (uses exactly 1 jump;
+			// question[0] at offset 12 cannot itself jump under RFC 1035 §4.1.4 backward-only rules).
+			var rrName = ""
+			if hasQ0Name && limits.maxPointerJumps >= 1 && pos > DNS_HEADER_LEN &&
+					data.Len() - pos >= 2 && data[pos] == 0xC0u8 && data[pos + 1] == 0x0Cu8 {
+				rrName = q0Name
+				pos += 2
+			} else {
+				let d = try DecodeNameAt(data, pos, limits)
+				rrName = d.name
+				pos = d.nextPos
+			}
 			if data.Len() - pos < 10 {
 				return .Err(ErrTruncated("truncated DNS resource record header"))
 			}
@@ -291,7 +444,7 @@ pub fun DecodeMessageWithLimits(data: Slice[U8], limits: DnsLimits) -> DnsMessag
 			let rdata = try DecodeRecordData(data, rtype, rclass, ttl, pos, rdLen, limits)
 			pos += rdLen
 			let rec = DnsRecord{
-				name: d.name
+				name: rrName
 				rtype: rtype
 				rclass: rclass
 				ttl: ttl

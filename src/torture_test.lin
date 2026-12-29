@@ -255,3 +255,148 @@ fun TestDnsConcurrentSecurityTortureRaceStress(t: ^testing.Test) {
 	}
 	t.Equal(total, 4 * 200 * 5)
 }
+
+@Test
+fun TestDnsZeroAllocCodecAndOutboundCompressionRoundTrip(t: ^testing.Test) {
+	let limits = DnsLimits.Default()
+
+	// 1. EncodeQueryInto matches EncodeQueryWithEdns byte-for-byte (with and without EDNS0).
+	let qBuf = List[U8].WithCapacity(128)
+	t.AssertOk(EncodeQueryInto(0x4321u16, "api.example.com.", .AAAA, 4096, qBuf))
+	let qAlloc = t.AssertOk(EncodeQueryWithEdns(0x4321u16, "api.example.com.", .AAAA, 4096))
+	t.Assert(qBuf.AsSlice() == qAlloc.AsSlice(), "EncodeQueryInto must match EncodeQueryWithEdns")
+
+	// 2. DecodeHeader fast-path & truncation fail-closed.
+	let hdr = t.AssertOk(DecodeHeader(qBuf.AsSlice()))
+	t.Equal(hdr.txid as I64, 0x4321)
+	t.Equal(hdr.qdCount as I64, 1)
+	t.Equal(hdr.arCount as I64, 1)
+	match DecodeHeader(qBuf.AsSlice()[0..11]) {
+		.Ok(_) => t.Fail("11B header must fail truncated")
+		.Err(e) => t.Assert(e.Kind() == .Truncated, "11B header truncated")
+	}
+
+	// 3. DecodeNameInto zero-alloc decoding & pointer-loop rejection.
+	let nameOut = List[U8].WithCapacity(256)
+	let nextOff = t.AssertOk(DecodeNameInto(qBuf.AsSlice(), DNS_HEADER_LEN, limits, nameOut))
+	t.Equal(String.FromBytes(nameOut.AsSlice()), "api.example.com")
+	t.Equal(nextOff, DNS_HEADER_LEN + 17)
+	let selfLoop = HexToBytes("1111 8180 0001 0000 0000 0000 c00c 0001 0001")
+	nameOut.Clear()
+	match DecodeNameInto(selfLoop.AsSlice(), DNS_HEADER_LEN, limits, nameOut) {
+		.Ok(_) => t.Fail("DecodeNameInto self-loop must fail")
+		.Err(e) => t.Assert(e.Kind() == .PointerLoop, "DecodeNameInto self-loop")
+	}
+
+	// 4. EncodeMessageCompressedInto shrinks multi-record responses & round-trips identically
+	//    (including CNAME/MX/NS/PTR backward pointers and RFC 2782 uncompressed SRV targets).
+	var ip4 = Array[U8, 4].Zero()
+	ip4[0] = 93u8
+	ip4[1] = 184u8
+	ip4[2] = 216u8
+	ip4[3] = 34u8
+	let msg = DnsMessage{
+		txid: 0xBEEFu16
+		qr: true
+		opcode: 0u8
+		aa: true
+		tc: false
+		rd: true
+		ra: true
+		z: 0u8
+		rcode: 0u8
+		questions: [DnsQuestion.New("api.prod.example.com", .A)]
+		answers: [
+			DnsRecord{
+				name: "API.PROD.EXAMPLE.COM."
+				rtype: .CNAME
+				rclass: DNS_CLASS_IN
+				ttl: 300u32
+				data: .CNAME("edge.prod.example.com")
+			},
+			DnsRecord{
+				name: "edge.prod.example.com"
+				rtype: .A
+				rclass: DNS_CLASS_IN
+				ttl: 60u32
+				data: .A(ip4)
+			},
+			DnsRecord{
+				name: "prod.example.com"
+				rtype: .MX
+				rclass: DNS_CLASS_IN
+				ttl: 600u32
+				data: .MX(MxData{ preference: 10u16; exchange: "mail.example.com" })
+			},
+			DnsRecord{
+				name: "_http._tcp.example.com"
+				rtype: .SRV
+				rclass: DNS_CLASS_IN
+				ttl: 600u32
+				data: .SRV(SrvData{
+					priority: 10u16
+					weight: 20u16
+					port: 443u16
+					target: "edge.prod.example.com"
+				})
+			},
+		]
+		authorities: [
+			DnsRecord{
+				name: "example.com"
+				rtype: .NS
+				rclass: DNS_CLASS_IN
+				ttl: 3600u32
+				data: .NS("ns1.example.com")
+			},
+		]
+		additionals: []
+	}
+
+	let uncomp = List[U8].WithCapacity(512)
+	t.AssertOk(EncodeMessageInto(msg, limits, uncomp))
+	let comp = List[U8].WithCapacity(512)
+	t.AssertOk(EncodeMessageCompressedInto(msg, limits, comp))
+	t.Assert(comp.Len() < uncomp.Len(), "compressed DNS response must be smaller than uncompressed")
+
+	let decoded = t.AssertOk(DecodeMessageWithLimits(comp.AsSlice(), limits))
+	t.AssertOk(ValidateResponse(decoded, 0xBEEFu16, DnsQuestion.New("API.PROD.EXAMPLE.COM.", .A)))
+	t.Equal(decoded.answers.Len(), 4)
+	t.Equal(decoded.authorities.Len(), 1)
+	t.Equal(NormalizeDnsName(decoded.answers[0].name), "api.prod.example.com")
+	match decoded.answers[0].data {
+		.CNAME(tgt) => t.Equal(NormalizeDnsName(tgt), "edge.prod.example.com")
+		_ => t.Fail("expected CNAME")
+	}
+	match decoded.answers[1].FormatIp() {
+		.Some(ip) => t.Equal(ip, "93.184.216.34")
+		.None => t.Fail("expected A IP")
+	}
+	match decoded.answers[2].data {
+		.MX(mx) => {
+			t.Equal(mx.preference as I64, 10)
+			t.Equal(NormalizeDnsName(mx.exchange), "mail.example.com")
+		}
+		_ => t.Fail("expected MX")
+	}
+	match decoded.answers[3].data {
+		.SRV(srv) => {
+			t.Equal(srv.port as I64, 443)
+			t.Equal(NormalizeDnsName(srv.target), "edge.prod.example.com")
+		}
+		_ => t.Fail("expected SRV")
+	}
+	match decoded.authorities[0].data {
+		.NS(ns) => t.Equal(NormalizeDnsName(ns), "ns1.example.com")
+		_ => t.Fail("expected NS")
+	}
+
+	// 5. Fast-path 0xC0 0x0C question-name reuse MUST still respect maxPointerJumps == 0!
+	let zeroJumpLimits = DnsLimits{ maxPacketBytes: 65535; maxPointerJumps: 0; maxRecords: 1024 }
+	ExpectErrKind(
+		t,
+		DecodeMessageWithLimits(comp.AsSlice(), zeroJumpLimits),
+		.PointerLoop,
+		"maxPointerJumps=0 must still reject 0xC00C pointer",
+	)
+}

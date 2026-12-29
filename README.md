@@ -71,8 +71,8 @@ For IP-literal DoT/DoH endpoints with a custom CA certificate, set `tlsCfg.serve
 
 - **Errors**: `DnsErrorKind { InvalidPacket; PointerLoop; TxidMismatch; Truncated; LimitExceeded; Timeout; Network; Tls }`, `DnsError`
 - **Types**: `DNS_CLASS_IN`, `DnsLimits`, `RecordType`, `MxData`, `SrvData`, `OptData`, `RecordData`, `DnsQuestion`, `DnsRecord`, `DnsMessage`, `NormalizeDnsName`, `FormatIpv4`, `FormatIpv6`
-- **Codec**: `EncodeName`, `EncodeQuery`, `EncodeQueryWithEdns`, `EncodeMessage`, `EncodeMessageWithLimits`, `DecodeMessage`, `DecodeMessageWithLimits`, `ValidateResponse`, `FrameTcpMessage`, `DecodeTcpLength`
-- **Client** (`HAS_NET`): `DnsClientOptions`, `DnsClient` (`New`, `NewWithOptions`, `NewWithTls`, `WithTlsConfig`, `WithLimits`, `QueryUdp`, `QueryUdpWithTxid`, `QueryTcp`, `QueryTcpWithTxid`, `QueryDot`, `QueryDotWithTxid`, `QueryDoh`, `QueryDohWithTxid`)
+- **Codec**: `DnsHeader`, `DecodeHeader`, `EncodeName`, `EncodeQuery`, `EncodeQueryWithEdns`, `EncodeQueryInto`, `EncodeMessage`, `EncodeMessageWithLimits`, `EncodeMessageInto`, `EncodeMessageCompressedInto`, `DecodeNameInto`, `DecodeMessage`, `DecodeMessageWithLimits`, `ValidateResponse`, `FrameTcpMessage`, `DecodeTcpLength`
+- **Client & Batch UDP Server** (`HAS_NET`): `DnsClientOptions`, `DnsClient` (`New`, `NewWithOptions`, `NewWithTls`, `WithTlsConfig`, `WithLimits`, `QueryUdp`, `QueryUdpWithTxid`, `QueryUdpBatch`, `QueryTcp`, `QueryTcpWithTxid`, `QueryDot`, `QueryDotWithTxid`, `QueryDoh`, `QueryDohWithTxid`), `DnsUdpBatchQuery`, `DnsBatchResult`, `DnsUdpServer`
 
 ## Testing & Verification
 
@@ -87,24 +87,29 @@ lin test --no-cache --race -v .
 lin bench . --samples 5 --time 200ms
 ```
 
-## Performance Baselines
+## Performance Baselines (`0.1.4` → `0.1.5`)
 
-Measured with [Lin](https://github.com/linlang-dev/lin) `0.20.2` on `aarch64-macos` via `lin bench . --samples 5 --time 200ms`:
+Measured with [Lin](https://github.com/linlang-dev/lin) `0.22.0-rc.1` on Apple M6 (`aarch64-macos`) via `lin bench . --samples 5 --time 200ms`:
 
-| Benchmark | Median | B/op | allocs/op |
-| --- | ---: | ---: | ---: |
-| `BenchEncodeQuery` | 4.8 us | 112 B | 2 |
-| `BenchDecodeAResponse` | 15.2 us | 415 B | 10 |
-| `BenchDecodeSrvResponse` | 15.2 us | 481 B | 12 |
-| `BenchDecodeCompressedName` | 9.6 us | 289 B | 7 |
+| Benchmark | `0.1.4` Baseline | `0.1.5` | Throughput (`0.1.5`) | Allocs (`0.1.5`) | Speedup |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `BenchEncodeQueryInto` vs `BenchEncodeQuery` | 592.6 ns (2 allocs) | **119.8 ns** | — | **0 B / 0** | **4.95×** |
+| `BenchEncodeQuery` | 592.6 ns | **356.6 ns** | — | 92 B / 2 | **1.66×** |
+| `BenchDecodeSrvResponse` | 1.6 us (9 allocs) | **1.1 us** | — | 334 B / 8 | **1.45×** |
+| `BenchDecodeAResponse` | 1.3 us (8 allocs) | **976.2 ns** | — | 304 B / 7 | **1.33×** |
+| `BenchDecodeNameInto` | — | **161.9 ns** | **382.9 MB/s** | **0 B / 0** | zero-alloc |
+| `BenchDecodeHeader` | — | **15.8 ns** | **726.3 MB/s** | **0 B / 0** | zero-alloc |
+| `BenchValidateResponse` | — | **44.9 ns** | — | **0 B / 0** | zero-alloc |
+| `BenchEncodeMessageCompressedInto` | — | **2.4 us** | **36.0 MB/s** | **0 B / 0** | zero-alloc |
+| `BenchDecodeCompressedName` (8-hop backward) | — | **2.4 us** | **34.2 MB/s** | 688 B / 14 | RFC 1035 §4.1.4 |
 
-> All benchmarks keep strict compression loop detection and length/budget checks enabled and rotate across deterministic samples. Shared-host latency medians vary with scheduler load.
+> All benchmarks keep strict RFC 1035 §4.1.4 backward-only compression pointer loop detection and length/budget checks enabled and rotate across deterministic samples. Shared-host latency medians vary with scheduler load.
 
 ## Known Limitations
 
 - **No DNSSEC or mDNS**: Does not verify DNSSEC (`RRSIG`/`DNSKEY`/`DS`) signatures or perform mDNS/LLMNR multicast discovery.
-- **No recursive resolver / authoritative server**: Provides a stub client and Sans-IO wire codec only.
-- **Uncompressed outbound encoding**: `EncodeMessage` emits uncompressed domain names for simplicity and determinism; decoding fully supports RFC 1035 compression pointers.
+- **No recursive resolver / authoritative server**: Provides a stub client, batch UDP server helper (`DnsUdpServer`), and Sans-IO wire codec only.
+- **Outbound compression**: `EncodeMessage` / `EncodeMessageInto` emit uncompressed domain names for simplicity and determinism; use `EncodeMessageCompressedInto` for RFC 1035 §4.1.4 outbound backward-pointer compression (also used by `DnsUdpServer.ServeBatch`). Decoding fully supports RFC 1035 compression pointers.
 - **DoH transport**: Uses HTTP/1.1 `POST application/dns-message` via `lin-community/tls`; `GET` wire-format queries and HTTP/2/HTTP/3 pooling are not yet implemented.
 - **Windows system root store**: On Windows, `lin-community/tls` does not auto-load CryptoAPI certificate stores; supply a PEM bundle via `tlsCfg.AddRootCaPem(...)`.
 

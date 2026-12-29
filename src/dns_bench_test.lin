@@ -77,22 +77,164 @@ fun BenchDecodeSrvResponse(b: ^testing.Bench) {
 
 @Bench
 fun BenchDecodeCompressedName(b: ^testing.Bench) {
-	// 8-hop non-cyclic pointer chain resolving to a 4-label domain name.
-	let buf = BenchHex("1234 8180 0001 0000 0000 0000")
+	// RFC 1035 §4.1.4 valid 8-hop backward compression pointer chain:
+	// 8 questions where each question points back to the previous label (strictly backward).
+	let buf = BenchHex("1234 8180 0009 0000 0000 0000")
+	// Q0 at offset 12: "com" (root-terminated)
+	var prevOff = buf.Len()
+	let q0 = BenchHex("03636f6d 00 0001 0001")
+	buf.AppendSlice(q0.AsSlice())
+	// Q1..Q8: each prepends a 1-byte label and points strictly backward to `prevOff`.
 	var j: I64 = 0
 	for j < 8 {
-		let next = 12 + (j + 1) * 2
-		buf.Push((0xC0 | ((next >> 8) & 0x3F)) as U8)
-		buf.Push((next & 0xFF) as U8)
+		let curOff = buf.Len()
+		buf.Push(1u8)
+		buf.Push((b'a' as I64 + j) as U8)
+		buf.Push((0xC0 | ((prevOff >> 8) & 0x3F)) as U8)
+		buf.Push((prevOff & 0xFF) as U8)
+		buf.Push(0u8)
+		buf.Push(1u8)
+		buf.Push(0u8)
+		buf.Push(1u8)
+		prevOff = curOff
 		j += 1
 	}
-	let tail = BenchHex("03617069 0470726f64 076578616d706c65 03636f6d 00 0001 0001")
-	buf.AppendSlice(tail.AsSlice())
+	b.SetBytes(buf.Len())
 	b.Iter { =>
 		let msg = match DecodeMessage(buf.AsSlice()) {
 			.Ok(m) => m
 			.Err(e) => panic e.ToString()
 		}
 		b.Keep(msg)
+	}
+}
+
+@Bench
+fun BenchEncodeQueryInto(b: ^testing.Bench) {
+	let names: List[String] = [
+		"example.com", "api.service.internal", "sub1.sub2.sub3.example.org",
+		"_ldap._tcp.dc.example.net",
+	]
+	let out = List[U8].WithCapacity(128)
+	let idx: List[I64] = [0]
+	b.Iter { =>
+		out.Clear()
+		let i = idx[0]
+		let name = names[i & 3]
+		let txid = (i & 0xFFFF) as U16
+		match EncodeQueryInto(txid, name, .A, 0, out) {
+			.Ok(_) => b.Keep(out.Len())
+			.Err(e) => panic e.ToString()
+		}
+		idx.Set(0, i + 1)
+	}
+}
+
+@Bench
+fun BenchDecodeNameInto(b: ^testing.Bench) {
+	let pkt = BenchHex("abcd 8180 0001 0001 0000 0000 055f6c646170 045f746370 076578616d706c65 03636f6d 00 0021 0001 c00c 0021 0001 00000e10 000d 000a 0014 0185 046c646170 c017")
+	let sl = pkt.AsSlice()
+	let limits = DnsLimits.Default()
+	let out = List[U8].WithCapacity(256)
+	b.SetBytes(sl.Len())
+	b.Iter { =>
+		out.Clear()
+		match DecodeNameInto(sl, 12, limits, out) {
+			.Ok(next) => {
+				out.Clear()
+				match DecodeNameInto(sl, next + 4, limits, out) {
+					.Ok(n2) => b.Keep(n2 + out.Len())
+					.Err(e) => panic e.ToString()
+				}
+			}
+			.Err(e) => panic e.ToString()
+		}
+	}
+}
+
+@Bench
+fun BenchDecodeHeader(b: ^testing.Bench) {
+	let pkt = BenchHex("1234 8180 0001 0001 0000 0000 076578616d706c65 03636f6d 00 0001 0001")
+	let sl = pkt.AsSlice()
+	b.SetBytes(DNS_HEADER_LEN)
+	b.Iter { =>
+		match DecodeHeader(sl) {
+			.Ok(h) => b.Keep(h.txid as I64 + h.anCount as I64)
+			.Err(e) => panic e.ToString()
+		}
+	}
+}
+
+@Bench
+fun BenchEncodeMessageCompressedInto(b: ^testing.Bench) {
+	var ip1 = Array[U8, 4].Zero()
+	ip1[0] = 93u8
+	ip1[1] = 184u8
+	ip1[2] = 216u8
+	ip1[3] = 34u8
+	let msg = DnsMessage{
+		txid: 0x1234u16
+		qr: true
+		opcode: 0u8
+		aa: true
+		tc: false
+		rd: true
+		ra: true
+		z: 0u8
+		rcode: 0u8
+		questions: [DnsQuestion.New("api.prod.example.com", .A)]
+		answers: [
+			DnsRecord{
+				name: "api.prod.example.com"
+				rtype: .CNAME
+				rclass: DNS_CLASS_IN
+				ttl: 300u32
+				data: .CNAME("edge.prod.example.com")
+			},
+			DnsRecord{
+				name: "edge.prod.example.com"
+				rtype: .A
+				rclass: DNS_CLASS_IN
+				ttl: 60u32
+				data: .A(ip1)
+			},
+		]
+		authorities: [
+			DnsRecord{
+				name: "prod.example.com"
+				rtype: .NS
+				rclass: DNS_CLASS_IN
+				ttl: 3600u32
+				data: .NS("ns1.example.com")
+			},
+		]
+		additionals: []
+	}
+	let limits = DnsLimits.Default()
+	let out = List[U8].WithCapacity(256)
+	_ = EncodeMessageCompressedInto(msg, limits, out)
+	b.SetBytes(out.Len())
+	b.Iter { =>
+		out.Clear()
+		match EncodeMessageCompressedInto(msg, limits, out) {
+			.Ok(_) => b.Keep(out.Len())
+			.Err(e) => panic e.ToString()
+		}
+	}
+}
+
+@Bench
+fun BenchValidateResponse(b: ^testing.Bench) {
+	let pkt = BenchHex("1234 8180 0001 0001 0000 0000 076578616d706c65 03636f6d 00 0001 0001 c00c 0001 0001 0000012c 0004 5db8d822")
+	let resp = match DecodeMessage(pkt.AsSlice()) {
+		.Ok(m) => m
+		.Err(e) => panic e.ToString()
+	}
+	let expectedQ = DnsQuestion.New("EXAMPLE.COM.", .A)
+	b.Iter { =>
+		match ValidateResponse(resp, 0x1234u16, expectedQ) {
+			.Ok(_) => b.Keep(1)
+			.Err(e) => panic e.ToString()
+		}
 	}
 }
