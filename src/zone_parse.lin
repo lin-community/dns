@@ -1,0 +1,492 @@
+//! RFC 1035 authoritative zone master-file tokenizer and resource-record parser.
+
+struct ZoneToken {
+	text: String
+	quoted: Bool
+}
+
+struct ZoneLine {
+	indented: Bool
+	tokens: List[ZoneToken]
+}
+
+struct QuotedTokenResult {
+	text: String
+	nextPos: I64
+}
+
+fun ReadQuotedToken(raw: Slice[U8], start: I64) -> QuotedTokenResult ! DnsError {
+	let n = raw.Len()
+	let out = List[U8].WithCapacity(32)
+	var i = start + 1
+	for i < n {
+		let c = raw[i]
+		if c == b'"' {
+			return .Ok(QuotedTokenResult{ text: String.FromBytes(out.AsSlice()); nextPos: i + 1 })
+		}
+		if c == b'\\' {
+			i += 1
+			if i >= n {
+				return .Err(ErrInvalidPacket("unterminated escape in quoted zone string"))
+			}
+			let esc = raw[i]
+			if esc >= b'0' && esc <= b'9' {
+				if i + 2 >= n || raw[i + 1] < b'0' || raw[i + 1] > b'9' || raw[i + 2] < b'0' || raw[i + 2] > b'9' {
+					return .Err(ErrInvalidPacket("invalid decimal escape in zone string"))
+				}
+				let v = (esc - b'0') as I64 * 100 + (raw[i + 1] - b'0') as I64 * 10 + (raw[i + 2] - b'0') as I64
+				if v > 255 {
+					return .Err(ErrInvalidPacket("decimal escape exceeds 255 in zone string"))
+				}
+				out.Push(v as U8)
+				i += 3
+				continue
+			}
+			out.Push(esc)
+			i += 1
+			continue
+		}
+		out.Push(c)
+		i += 1
+	}
+	.Err(ErrInvalidPacket("unclosed quoted string in zone file"))
+}
+
+fun TokenizeZoneFile(text: String) -> List[ZoneLine] ! DnsError {
+	let raw = text.Bytes()
+	let n = raw.Len()
+	let lines: List[ZoneLine] = []
+	var curTokens: List[ZoneToken] = []
+	var curIndented = false
+	var lineStart = true
+	var parenDepth: I64 = 0
+	var i: I64 = 0
+
+	for i < n {
+		let c = raw[i]
+		if c == b'\r' {
+			i += 1
+			continue
+		}
+		if c == b'\n' {
+			if parenDepth == 0 {
+				if curTokens.Len() > 0 {
+					lines.Push(ZoneLine{ indented: curIndented; tokens: curTokens })
+					curTokens = []
+				}
+				curIndented = false
+				lineStart = true
+			}
+			i += 1
+			continue
+		}
+		if c == b';' {
+			for i < n && raw[i] != b'\n' {
+				i += 1
+			}
+			continue
+		}
+		if c == b' ' || c == b'\t' {
+			if lineStart && parenDepth == 0 && curTokens.Len() == 0 {
+				curIndented = true
+			}
+			i += 1
+			continue
+		}
+		lineStart = false
+		if c == b'(' {
+			parenDepth += 1
+			i += 1
+			continue
+		}
+		if c == b')' {
+			if parenDepth == 0 {
+				return .Err(ErrInvalidPacket("unmatched ')' in zone file"))
+			}
+			parenDepth -= 1
+			i += 1
+			continue
+		}
+		if c == b'"' {
+			let res = try ReadQuotedToken(raw, i)
+			curTokens.Push(ZoneToken{ text: res.text; quoted: true })
+			i = res.nextPos
+			continue
+		}
+		let start = i
+		for i < n {
+			let ch = raw[i]
+			if ch == b' ' || ch == b'\t' || ch == b'\n' || ch == b'\r' || ch == b';' ||
+					ch == b'(' || ch == b')' || ch == b'"' {
+				break
+			}
+			i += 1
+		}
+		curTokens.Push(ZoneToken{ text: String.FromBytes(raw[start..i]); quoted: false })
+	}
+	if parenDepth != 0 {
+		return .Err(ErrInvalidPacket("unclosed '(' in zone file"))
+	}
+	if curTokens.Len() > 0 {
+		lines.Push(ZoneLine{ indented: curIndented; tokens: curTokens })
+	}
+	.Ok(lines)
+}
+
+fun ValidateDomainNameText(name: String) -> Unit ! DnsError {
+	let tmp = List[U8].WithCapacity(64)
+	EncodeName(name, tmp)
+}
+
+fun ResolveZoneDomain(rawName: String, origin: String) -> String ! DnsError {
+	if rawName == "@" {
+		if origin.Len() == 0 {
+			return .Err(ErrInvalidPacket("'@' used without active $ORIGIN"))
+		}
+		return .Ok(origin)
+	}
+	if rawName == "." {
+		return .Ok("")
+	}
+	let norm = if rawName.EndsWith(".") {
+		NormalizeDnsName(rawName)
+	} else {
+		if origin.Len() == 0 {
+			return .Err(ErrInvalidPacket("relative domain name without active $ORIGIN: " + rawName))
+		}
+		NormalizeDnsName(rawName + "." + origin)
+	}
+	try ValidateDomainNameText(norm)
+	.Ok(norm)
+}
+
+fun IsKnownRecordTypeToken(upper: String) -> Bool {
+	upper == "SOA" || upper == "NS" || upper == "A" || upper == "AAAA" || upper == "CNAME" ||
+		upper == "MX" || upper == "TXT" || upper == "SRV" || upper == "CAA" || upper == "PTR"
+}
+
+fun IsClassToken(upper: String) -> Bool {
+	upper == "IN" || upper == "CS" || upper == "CH" || upper == "HS"
+}
+
+struct ParsedRrResult {
+	record: DnsRecord
+	soa: ?SoaData
+}
+
+fun ParseZoneRecordData(
+	owner: String,
+	ttl: U32,
+	rtypeStr: String,
+	tokens: List[ZoneToken],
+	rdataIdx: I64,
+	origin: String,
+) -> ParsedRrResult ! DnsError {
+	let rem = tokens.Len() - rdataIdx
+	if rem <= 0 {
+		return .Err(ErrInvalidPacket("missing RDATA for " + rtypeStr + " record"))
+	}
+	if rtypeStr == "A" {
+		if rem != 1 || tokens[rdataIdx].quoted {
+			return .Err(ErrInvalidPacket("A record requires exactly 1 IPv4 token"))
+		}
+		let v4 = try ParseIpv4(tokens[rdataIdx].text)
+		return .Ok(ParsedRrResult{
+			record: DnsRecord{
+				name: owner
+				rtype: .A
+				rclass: DNS_CLASS_IN
+				ttl: ttl
+				data: .A(v4)
+			}
+			soa: .None
+		})
+	}
+	if rtypeStr == "AAAA" {
+		if rem != 1 || tokens[rdataIdx].quoted {
+			return .Err(ErrInvalidPacket("AAAA record requires exactly 1 IPv6 token"))
+		}
+		let v6 = try ParseIpv6(tokens[rdataIdx].text)
+		return .Ok(ParsedRrResult{
+			record: DnsRecord{
+				name: owner
+				rtype: .AAAA
+				rclass: DNS_CLASS_IN
+				ttl: ttl
+				data: .AAAA(v6)
+			}
+			soa: .None
+		})
+	}
+	if rtypeStr == "NS" || rtypeStr == "CNAME" || rtypeStr == "PTR" {
+		if rem != 1 || tokens[rdataIdx].quoted {
+			return .Err(ErrInvalidPacket(rtypeStr + " record requires exactly 1 domain token"))
+		}
+		let target = try ResolveZoneDomain(tokens[rdataIdx].text, origin)
+		if rtypeStr == "NS" {
+			return .Ok(ParsedRrResult{
+				record: DnsRecord{
+					name: owner
+					rtype: .NS
+					rclass: DNS_CLASS_IN
+					ttl: ttl
+					data: .NS(target)
+				}
+				soa: .None
+			})
+		}
+		if rtypeStr == "CNAME" {
+			return .Ok(ParsedRrResult{
+				record: DnsRecord{
+					name: owner
+					rtype: .CNAME
+					rclass: DNS_CLASS_IN
+					ttl: ttl
+					data: .CNAME(target)
+				}
+				soa: .None
+			})
+		}
+		return .Ok(ParsedRrResult{
+			record: DnsRecord{
+				name: owner
+				rtype: .PTR
+				rclass: DNS_CLASS_IN
+				ttl: ttl
+				data: .PTR(target)
+			}
+			soa: .None
+		})
+	}
+	if rtypeStr == "MX" {
+		if rem != 2 || tokens[rdataIdx].quoted || tokens[rdataIdx + 1].quoted {
+			return .Err(ErrInvalidPacket("MX record requires preference and exchange"))
+		}
+		let pref = try ParseU16Val(tokens[rdataIdx].text, "MX preference")
+		let exch = try ResolveZoneDomain(tokens[rdataIdx + 1].text, origin)
+		return .Ok(ParsedRrResult{
+			record: DnsRecord{
+				name: owner
+				rtype: .MX
+				rclass: DNS_CLASS_IN
+				ttl: ttl
+				data: .MX(MxData{ preference: pref; exchange: exch })
+			}
+			soa: .None
+		})
+	}
+	if rtypeStr == "TXT" {
+		let parts = List[String].WithCapacity(rem)
+		var ti = rdataIdx
+		for ti < tokens.Len() {
+			let s = tokens[ti].text
+			if s.Bytes().Len() > 255 {
+				return .Err(ErrLimitExceeded("TXT character-string exceeds 255 bytes"))
+			}
+			parts.Push(s)
+			ti += 1
+		}
+		return .Ok(ParsedRrResult{
+			record: DnsRecord{
+				name: owner
+				rtype: .TXT
+				rclass: DNS_CLASS_IN
+				ttl: ttl
+				data: .TXT(parts)
+			}
+			soa: .None
+		})
+	}
+	if rtypeStr == "SRV" {
+		if rem != 4 {
+			return .Err(ErrInvalidPacket("SRV record requires priority weight port target"))
+		}
+		let prio = try ParseU16Val(tokens[rdataIdx].text, "SRV priority")
+		let weight = try ParseU16Val(tokens[rdataIdx + 1].text, "SRV weight")
+		let port = try ParseU16Val(tokens[rdataIdx + 2].text, "SRV port")
+		let target = try ResolveZoneDomain(tokens[rdataIdx + 3].text, origin)
+		return .Ok(ParsedRrResult{
+			record: DnsRecord{
+				name: owner
+				rtype: .SRV
+				rclass: DNS_CLASS_IN
+				ttl: ttl
+				data: .SRV(SrvData{
+					priority: prio
+					weight: weight
+					port: port
+					target: target
+				})
+			}
+			soa: .None
+		})
+	}
+	if rtypeStr == "CAA" {
+		if rem != 3 {
+			return .Err(ErrInvalidPacket("CAA record requires flags tag value"))
+		}
+		let flags = try ParseU8Val(tokens[rdataIdx].text, "CAA flags")
+		let caa = CaaData{
+			flags: flags
+			tag: tokens[rdataIdx + 1].text
+			value: tokens[rdataIdx + 2].text
+		}
+		let rr = try caa.ToRecord(owner, ttl)
+		return .Ok(ParsedRrResult{ record: rr; soa: .None })
+	}
+	if rtypeStr == "SOA" {
+		if rem != 7 {
+			return .Err(ErrInvalidPacket("SOA record requires mname rname serial refresh retry expire minimum"))
+		}
+		let mname = try ResolveZoneDomain(tokens[rdataIdx].text, origin)
+		let rname = try ResolveZoneDomain(tokens[rdataIdx + 1].text, origin)
+		let serial = try ParseU32Val(tokens[rdataIdx + 2].text, "SOA serial")
+		let refresh = try ParseZoneTtl(tokens[rdataIdx + 3].text)
+		let retry = try ParseZoneTtl(tokens[rdataIdx + 4].text)
+		let expire = try ParseZoneTtl(tokens[rdataIdx + 5].text)
+		let minimum = try ParseZoneTtl(tokens[rdataIdx + 6].text)
+		let soa = SoaData{
+			mname: mname
+			rname: rname
+			serial: serial
+			refresh: refresh
+			retry: retry
+			expire: expire
+			minimum: minimum
+		}
+		let rr = try soa.ToRecord(owner, ttl)
+		return .Ok(ParsedRrResult{ record: rr; soa: .Some(soa) })
+	}
+	.Err(ErrInvalidPacket("unsupported zone RR type: " + rtypeStr))
+}
+
+struct ParsedZoneData {
+	origin: String
+	defaultTtl: U32
+	soa: ?SoaData
+	records: List[DnsRecord]
+}
+
+fun ParseZoneText(text: String, defaultOrigin: String) -> ParsedZoneData ! DnsError {
+	let lines = try TokenizeZoneFile(text)
+	var origin = if defaultOrigin.Len() > 0 {
+		let n = NormalizeDnsName(defaultOrigin)
+		try ValidateDomainNameText(n)
+		n
+	} else {
+		""
+	}
+	var rootOrigin = origin
+	var defaultTtl: U32 = 3600u32
+	var hasDefaultTtl = false
+	var lastOwner = ""
+	var soa: ?SoaData = .None
+	let records: List[DnsRecord] = []
+
+	for line in lines {
+		let toks = line.tokens
+		if toks.Len() == 0 {
+			continue
+		}
+		let firstUpper = toks[0].text.ToAsciiUpper()
+		if !line.indented && firstUpper == "$ORIGIN" {
+			if toks.Len() != 2 || toks[1].quoted {
+				return .Err(ErrInvalidPacket("$ORIGIN requires exactly 1 domain argument"))
+			}
+			let nextOrigin = try ResolveZoneDomain(toks[1].text, origin)
+			origin = nextOrigin
+			if rootOrigin.Len() == 0 {
+				rootOrigin = nextOrigin
+			}
+			continue
+		}
+		if !line.indented && firstUpper == "$TTL" {
+			if toks.Len() != 2 || toks[1].quoted {
+				return .Err(ErrInvalidPacket("$TTL requires exactly 1 TTL argument"))
+			}
+			defaultTtl = try ParseZoneTtl(toks[1].text)
+			hasDefaultTtl = true
+			continue
+		}
+		if !line.indented && firstUpper.StartsWith("$") {
+			return .Err(ErrInvalidPacket("unsupported zone directive: " + toks[0].text))
+		}
+
+		var idx: I64 = 0
+		var owner = ""
+		if line.indented {
+			if lastOwner.Len() == 0 {
+				return .Err(ErrInvalidPacket("indented zone record has no previous owner name"))
+			}
+			owner = lastOwner
+		} else {
+			if toks[0].quoted {
+				return .Err(ErrInvalidPacket("zone owner name must not be quoted"))
+			}
+			owner = try ResolveZoneDomain(toks[0].text, origin)
+			lastOwner = owner
+			idx = 1
+		}
+
+		var ttl = defaultTtl
+		var sawTtl = false
+		var sawClass = false
+		var rtypeStr = ""
+		for idx < toks.Len() {
+			let tok = toks[idx]
+			if tok.quoted {
+				return .Err(ErrInvalidPacket("unexpected quoted token before RR type"))
+			}
+			let up = tok.text.ToAsciiUpper()
+			if IsKnownRecordTypeToken(up) {
+				rtypeStr = up
+				idx += 1
+				break
+			}
+			if !sawClass && IsClassToken(up) {
+				if up != "IN" {
+					return .Err(ErrInvalidPacket("unsupported DNS class in zone file: " + tok.text))
+				}
+				sawClass = true
+				idx += 1
+				continue
+			}
+			if !sawTtl {
+				match ParseZoneTtl(tok.text) {
+					.Ok(parsedTtl) => {
+						ttl = parsedTtl
+						sawTtl = true
+						idx += 1
+						continue
+					}
+					.Err(_) => return .Err(ErrInvalidPacket("invalid TTL, class, or RR type: " + tok.text))
+				}
+			}
+			return .Err(ErrInvalidPacket("unexpected token before RR type: " + tok.text))
+		}
+		if rtypeStr.Len() == 0 {
+			return .Err(ErrInvalidPacket("missing RR type in zone record"))
+		}
+		if !sawTtl && !hasDefaultTtl && soa.IsNone() && rtypeStr != "SOA" {
+			ttl = defaultTtl
+		}
+		let parsed = try ParseZoneRecordData(owner, ttl, rtypeStr, toks, idx, origin)
+		if let .Some(s) = parsed.soa {
+			soa = .Some(s)
+			if !hasDefaultTtl {
+				defaultTtl = s.minimum
+			}
+		}
+		records.Push(parsed.record)
+	}
+
+	if rootOrigin.Len() == 0 && records.Len() > 0 {
+		rootOrigin = records[0].name
+	}
+	.Ok(ParsedZoneData{
+		origin: rootOrigin
+		defaultTtl: defaultTtl
+		soa: soa
+		records: records
+	})
+}

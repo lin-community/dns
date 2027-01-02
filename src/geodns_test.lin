@@ -1,0 +1,280 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun BuildSampleGeoRouter() -> GeoDnsRouter {
+	let r0 = match GeoSubnetRule.FromCidr("0.0.0.0/0", "global") {
+		.Ok(r) => r
+		.Err(e) => panic e.ToString()
+	}
+	let r1 = match GeoSubnetRule.FromCidr("10.0.0.0/8", "us") {
+		.Ok(r) => r
+		.Err(e) => panic e.ToString()
+	}
+	let r2 = match GeoSubnetRule.FromCidr("10.20.0.0/16", "us-east") {
+		.Ok(r) => r
+		.Err(e) => panic e.ToString()
+	}
+	let r3 = match GeoSubnetRule.FromCidr("2001:db8::/32", "eu") {
+		.Ok(r) => r
+		.Err(e) => panic e.ToString()
+	}
+	let r4 = match GeoSubnetRule.FromCidr("2001:db8:abcd::/48", "eu-central") {
+		.Ok(r) => r
+		.Err(e) => panic e.ToString()
+	}
+	let policy = GeoPolicy{
+		rules: [r0, r1, r2, r3, r4]
+		pools: [
+			GeoPool{
+				name: "us-east"
+				endpoints: [
+					GeoEndpoint{
+						id: "use1"
+						target: "198.51.100.1"
+						weight: 3
+						healthy: true
+						ttl: 30u32
+					},
+					GeoEndpoint{
+						id: "use2"
+						target: "198.51.100.2"
+						weight: 1
+						healthy: true
+						ttl: 30u32
+					},
+					GeoEndpoint{
+						id: "use-drained"
+						target: "198.51.100.3"
+						weight: 0
+						healthy: true
+						ttl: 30u32
+					},
+				]
+				fallbackPool: .Some("us")
+			},
+			GeoPool{
+				name: "us"
+				endpoints: [
+					GeoEndpoint{
+						id: "us-fb"
+						target: "198.51.100.99"
+						weight: 1
+						healthy: true
+						ttl: 60u32
+					},
+				]
+				fallbackPool: .Some("global")
+			},
+			GeoPool{
+				name: "eu"
+				endpoints: [
+					GeoEndpoint{
+						id: "eu-1"
+						target: "2001:db8:1::1"
+						weight: 1
+						healthy: true
+						ttl: 60u32
+					},
+				]
+				fallbackPool: .Some("global")
+			},
+			GeoPool{
+				name: "eu-central"
+				endpoints: [
+					GeoEndpoint{
+						id: "euc-1"
+						target: "2001:db8:2::1"
+						weight: 1
+						healthy: true
+						ttl: 60u32
+					},
+				]
+				fallbackPool: .Some("eu")
+			},
+			GeoPool{
+				name: "global"
+				endpoints: [
+					GeoEndpoint{
+						id: "glb-1"
+						target: "203.0.113.10"
+						weight: 1
+						healthy: true
+						ttl: 120u32
+					},
+				]
+				fallbackPool: .None
+			},
+		]
+		defaultPool: .Some("global")
+	}
+	match GeoDnsRouter.New(policy) {
+		.Ok(r) => r
+		.Err(e) => panic e.ToString()
+	}
+}
+
+@Test
+fun TestGeoDnsLongestPrefixWeightedAndFailover(t: ^testing.Test) {
+	let router = BuildSampleGeoRouter()
+
+	// IPv4 longest-prefix match: 10.20.5.5 matches /16 ("us-east") over /8 ("us") and /0 ("global").
+	var c1: I64 = 0
+	var c2: I64 = 0
+	var i: I64 = 0
+	for i < 40 {
+		let d = match router.Route("10.20.5.5") {
+			.Ok(dec) => dec
+			.Err(e) => {
+				t.Fail("Route failed: " + e.ToString())
+				return
+			}
+		}
+		t.Assert(d.matchedRegion == "us-east" && d.matchedPrefixLen == 16 && !d.usedFallback, "expected us-east /16")
+		if d.endpoint.id == "use1" {
+			c1 += 1
+		} else if d.endpoint.id == "use2" {
+			c2 += 1
+		} else {
+			t.Fail("unexpected endpoint selected: " + d.endpoint.id)
+		}
+		i += 1
+	}
+	t.Assert(
+		c1 == 30 && c2 == 10,
+		"expected exact 3:1 weighted split (30/10), got " + c1.ToString() + "/" + c2.ToString(),
+	)
+
+	// IPv6 longest-prefix match: 2001:db8:abcd:9::1 matches /48 ("eu-central") over /32 ("eu").
+	let d6 = match router.Route("2001:db8:abcd:9::1") {
+		.Ok(dec) => dec
+		.Err(e) => {
+			t.Fail("IPv6 route failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(
+		d6.matchedRegion == "eu-central" && d6.matchedPrefixLen == 48 && d6.endpoint.id == "euc-1",
+		"IPv6 LPM failed",
+	)
+
+	// Health failover: mark us-east unhealthy -> falls back to "us".
+	t.Assert(router.SetEndpointHealth("us-east", "use1", false), "health update use1")
+	t.Assert(router.SetEndpointHealth("us-east", "use2", false), "health update use2")
+	let fb1 = match router.Route("10.20.5.5") {
+		.Ok(dec) => dec
+		.Err(e) => {
+			t.Fail("expected fallback to us pool: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(fb1.usedFallback && fb1.poolName == "us" && fb1.endpoint.id == "us-fb", "expected failover to us")
+
+	// Fail-closed when primary + fallback + default are all unhealthy.
+	t.Assert(router.SetEndpointHealth("us", "us-fb", false), "health update us-fb")
+	t.Assert(router.SetEndpointHealth("global", "glb-1", false), "health update glb-1")
+	match router.Route("10.20.5.5") {
+		.Ok(_) => t.Fail("all-unhealthy pools must fail closed")
+		.Err(_) => {}
+	}
+	let q = DnsMessage{
+		txid: 77u16
+		qr: false
+		opcode: 0u8
+		aa: false
+		tc: false
+		rd: true
+		ra: false
+		z: 0u8
+		rcode: 0u8
+		questions: [DnsQuestion.New("edge.example.com", .A)]
+		answers: []
+		authorities: []
+		additionals: []
+	}
+	let servfail = match router.ResolveDns(q, "10.20.5.5") {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("ResolveDns failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(
+		servfail.rcode == DNS_RCODE_SERVFAIL && servfail.answers.Len() == 0,
+		"fail-closed DNS must return SERVFAIL",
+	)
+
+	// Invalid CIDR / IP rejections.
+	match GeoCidr.Parse("10.0.0.0/33") {
+		.Ok(_) => t.Fail("IPv4 /33 must fail")
+		.Err(_) => {}
+	}
+	match GeoCidr.Parse("2001:db8::/129") {
+		.Ok(_) => t.Fail("IPv6 /129 must fail")
+		.Err(_) => {}
+	}
+	match router.Route("not-an-ip") {
+		.Ok(_) => t.Fail("invalid client IP must fail")
+		.Err(_) => {}
+	}
+
+	// Cycle-safe fallback chain (poolA -> poolB -> poolA) fails closed cleanly without hanging.
+	let cycRule = match GeoSubnetRule.FromCidr("192.0.2.0/24", "poolA") {
+		.Ok(r) => r
+		.Err(e) => panic e.ToString()
+	}
+	let cycRouter = match GeoDnsRouter.New(GeoPolicy{
+		rules: [cycRule]
+		pools: [
+			GeoPool{ name: "poolA"; endpoints: []; fallbackPool: .Some("poolB") },
+			GeoPool{ name: "poolB"; endpoints: []; fallbackPool: .Some("poolA") },
+		]
+		defaultPool: .None
+	}) {
+		.Ok(r) => r
+		.Err(e) => panic e.ToString()
+	}
+	match cycRouter.Route("192.0.2.5") {
+		.Ok(_) => t.Fail("cyclic empty fallback pools must fail closed")
+		.Err(_) => {}
+	}
+}
+
+@When(BuildTarget.HAS_THREADS)
+@Test
+fun TestGeoDnsConcurrentRaceLookupsAndUpdates(t: ^testing.Test) {
+	let router = BuildSampleGeoRouter()
+	let updater = spawn {
+		var i: I64 = 0
+		for i < 100 {
+			let healthy = (i & 1) == 0
+			_ = router.SetEndpointHealth("us-east", "use1", healthy)
+			_ = router.SetEndpointWeight("us-east", "use2", if healthy { 1 } else { 4 })
+			i += 1
+		}
+		true
+	}
+	let workers = List[Task[I64]].WithCapacity(4)
+	var w: I64 = 0
+	for w < 4 {
+		let tk = spawn {
+			var ok: I64 = 0
+			var j: I64 = 0
+			for j < 200 {
+				if let .Ok(d) = router.Route("10.20.1.1") {
+					if d.endpoint.healthy && d.endpoint.weight > 0 {
+						ok += 1
+					}
+				}
+				j += 1
+			}
+			ok
+		}
+		workers.Push(tk)
+		w += 1
+	}
+	t.Assert(updater.Join(), "updater failed")
+	for tk in workers {
+		t.Assert(tk.Join() == 200, "concurrent GeoDNS lookups should always succeed with healthy endpoint")
+	}
+}

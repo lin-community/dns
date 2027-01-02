@@ -1,0 +1,403 @@
+//! Authoritative in-memory DNS zone, thread-safe atomic hot-reload `ZoneStore`, and RFC 1035/5936 AXFR framing.
+
+/// Immutable authoritative DNS zone snapshot indexed by normalized owner name.
+pub struct Zone {
+	origin: String
+	defaultTtl: U32
+	soa: ?SoaData
+	records: List[DnsRecord]
+	byName: Map[String, List[DnsRecord]]
+}
+
+fun BuildZoneIndex(records: List[DnsRecord]) -> Map[String, List[DnsRecord]] {
+	let idx: Map[String, List[DnsRecord]] = [:]
+	for rr in records {
+		let key = NormalizeDnsName(rr.name)
+		match idx.Get(key) {
+			.Some(bucket) => bucket.Push(rr)
+			.None => {
+				let bucket: List[DnsRecord] = [rr]
+				idx.Set(key, bucket)
+			}
+		}
+	}
+	idx
+}
+
+fun IsNameInZone(qname: String, origin: String) -> Bool {
+	if origin.Len() == 0 {
+		return true
+	}
+	if qname == origin {
+		return true
+	}
+	let qLen = qname.Len()
+	let oLen = origin.Len()
+	if qLen <= oLen + 1 {
+		return false
+	}
+	qname.EndsWith(origin) && qname.ByteAt(qLen - oLen - 1) == b'.'
+}
+
+def Zone {
+	/// Parses an RFC 1035 master zone file into an immutable `Zone`.
+	pub fun Parse(text: String, defaultOrigin: String) -> Zone ! DnsError {
+		let parsed = try ParseZoneText(text, defaultOrigin)
+		.Ok(Zone{
+			origin: parsed.origin
+			defaultTtl: parsed.defaultTtl
+			soa: parsed.soa
+			records: parsed.records
+			byName: BuildZoneIndex(parsed.records)
+		})
+	}
+
+	/// Constructs a `Zone` from an explicit origin, default TTL, and record list.
+	pub fun New(origin: String, defaultTtl: U32, records: List[DnsRecord]) -> Zone ! DnsError {
+		let normOrigin = NormalizeDnsName(origin)
+		if normOrigin.Len() > 0 {
+			try ValidateDomainNameText(normOrigin)
+		}
+		var foundSoa: ?SoaData = .None
+		let copy = List[DnsRecord].WithCapacity(records.Len())
+		for rr in records {
+			if rr.rtype.Code() == DNS_TYPE_SOA {
+				let s = try SoaData.FromRecord(rr)
+				foundSoa = .Some(s)
+			}
+			copy.Push(DnsRecord{
+				name: NormalizeDnsName(rr.name)
+				rtype: rr.rtype
+				rclass: rr.rclass
+				ttl: rr.ttl
+				data: rr.data
+			})
+		}
+		.Ok(Zone{
+			origin: normOrigin
+			defaultTtl: defaultTtl
+			soa: foundSoa
+			records: copy
+			byName: BuildZoneIndex(copy)
+		})
+	}
+
+	/// Returns the normalized zone origin (without trailing dot).
+	pub fun Origin(self) -> String {
+		self.origin
+	}
+
+	/// Returns the zone default TTL in seconds.
+	pub fun DefaultTtl(self) -> U32 {
+		self.defaultTtl
+	}
+
+	/// Returns the parsed `SOA` record payload if present.
+	pub fun Soa(self) -> ?SoaData {
+		self.soa
+	}
+
+	/// Returns the SOA serial number if an `SOA` record is present.
+	pub fun Serial(self) -> ?U32 {
+		match self.soa {
+			.Some(s) => .Some(s.serial)
+			.None => .None
+		}
+	}
+
+	/// Returns the SOA resource record if present.
+	pub fun SoaRecord(self) -> ?DnsRecord {
+		for rr in self.records {
+			if rr.rtype.Code() == DNS_TYPE_SOA {
+				return .Some(rr)
+			}
+		}
+		.None
+	}
+
+	/// Returns a shallow copy of all resource records in zone order.
+	pub fun Records(self) -> List[DnsRecord] {
+		let out = List[DnsRecord].WithCapacity(self.records.Len())
+		for rr in self.records {
+			out.Push(rr)
+		}
+		out
+	}
+
+	/// Returns the total number of resource records in the zone.
+	pub fun RecordCount(self) -> I64 {
+		self.records.Len()
+	}
+
+	/// Looks up records matching `(name, qtype)` (case-insensitive, trailing-dot normalized).
+	/// Supports `RecordType.Unknown(DNS_TYPE_ANY)` to return all RRsets at `name`.
+	pub fun Lookup(self, name: String, qtype: RecordType) -> List[DnsRecord] {
+		let key = NormalizeDnsName(name)
+		let code = qtype.Code()
+		let out: List[DnsRecord] = []
+		match self.byName.Get(key) {
+			.Some(bucket) => {
+				for rr in bucket {
+					if code == DNS_TYPE_ANY || rr.rtype.Code() == code {
+						out.Push(rr)
+					}
+				}
+			}
+			.None => {}
+		}
+		out
+	}
+
+	/// Resolves a DNS query message authoritatively against this zone (NOERROR, CNAME chase, NXDOMAIN, or REFUSED).
+	pub fun Resolve(self, query: DnsMessage) -> DnsMessage {
+		if query.questions.Len() != 1 {
+			return DnsMessage{
+				txid: query.txid
+				qr: true
+				opcode: query.opcode
+				aa: true
+				tc: false
+				rd: query.rd
+				ra: false
+				z: 0u8
+				rcode: DNS_RCODE_FORMERR
+				questions: query.questions
+				answers: []
+				authorities: []
+				additionals: []
+			}
+		}
+		let q = query.questions[0]
+		let qname = NormalizeDnsName(q.name)
+		if !IsNameInZone(qname, self.origin) {
+			return DnsMessage{
+				txid: query.txid
+				qr: true
+				opcode: query.opcode
+				aa: false
+				tc: false
+				rd: query.rd
+				ra: false
+				z: 0u8
+				rcode: DNS_RCODE_REFUSED
+				questions: [q]
+				answers: []
+				authorities: []
+				additionals: []
+			}
+		}
+		let answers: List[DnsRecord] = []
+		let authorities: List[DnsRecord] = []
+		var rcode = DNS_RCODE_NOERROR
+		match self.byName.Get(qname) {
+			.Some(bucket) => {
+				let wantCode = q.qtype.Code()
+				for rr in bucket {
+					if wantCode == DNS_TYPE_ANY || rr.rtype.Code() == wantCode {
+						answers.Push(rr)
+					}
+				}
+				if answers.Len() == 0 && wantCode != RecordType.CNAME.Code() {
+					// Check for CNAME at owner and follow up to 8 hops within zone.
+					var curName = qname
+					var depth: I64 = 0
+					for depth < 8 {
+						var nextTarget = ""
+						match self.byName.Get(curName) {
+							.Some(cb) => {
+								for rr in cb {
+									if rr.rtype.Code() == RecordType.CNAME.Code() {
+										answers.Push(rr)
+										match rr.data {
+											.CNAME(t) => nextTarget = NormalizeDnsName(t)
+											_ => {}
+										}
+										break
+									}
+								}
+							}
+							.None => break
+						}
+						if nextTarget.Len() == 0 {
+							break
+						}
+						let targetHits = self.Lookup(nextTarget, q.qtype)
+						if targetHits.Len() > 0 {
+							for hit in targetHits {
+								answers.Push(hit)
+							}
+							break
+						}
+						curName = nextTarget
+						depth += 1
+					}
+				}
+				if answers.Len() == 0 {
+					if let .Some(soaRr) = self.SoaRecord() {
+						authorities.Push(soaRr)
+					}
+				}
+			}
+			.None => {
+				rcode = DNS_RCODE_NXDOMAIN
+				if let .Some(soaRr) = self.SoaRecord() {
+					authorities.Push(soaRr)
+				}
+			}
+		}
+		DnsMessage{
+			txid: query.txid
+			qr: true
+			opcode: query.opcode
+			aa: true
+			tc: false
+			rd: query.rd
+			ra: false
+			z: 0u8
+			rcode: rcode
+			questions: [q]
+			answers: answers
+			authorities: authorities
+			additionals: []
+		}
+	}
+}
+
+struct ZoneStoreState {
+	primary: List[?Zone]
+	zones: Map[String, Zone]
+	version: List[U64]
+}
+
+/// Thread-safe atomic hot-reload container for authoritative `Zone` snapshots (backed by `Mutex`).
+pub struct ZoneStore {
+	mu: Mutex[ZoneStoreState]
+}
+
+def ZoneStore {
+	/// Creates an empty `ZoneStore` at version `0`.
+	pub fun Empty() -> ZoneStore {
+		ZoneStore{
+			mu: Mutex[ZoneStoreState].New(ZoneStoreState{ primary: [.None]; zones: [:]; version: [0u64] })
+		}
+	}
+
+	/// Creates a `ZoneStore` initialized with `initial` as the active zone at version `1`.
+	pub fun New(initial: Zone) -> ZoneStore {
+		let m: Map[String, Zone] = [:]
+		m.Set(initial.origin, initial)
+		ZoneStore{
+			mu: Mutex[ZoneStoreState].New(ZoneStoreState{ primary: [.Some(initial)]; zones: m; version: [1u64] })
+		}
+	}
+
+	/// Returns the current active primary `Zone` snapshot atomically.
+	pub fun Snapshot(self) -> ?Zone {
+		self.mu.With(st => st.primary[0])
+	}
+
+	/// Returns the monotonically increasing snapshot reload version.
+	pub fun Version(self) -> U64 {
+		self.mu.With(st => st.version[0])
+	}
+
+	/// Atomically swaps the active primary zone snapshot and updates its origin mapping.
+	pub fun Reload(self, next: Zone) -> U64 {
+		self.mu.With { st =>
+			st.primary.Set(0, .Some(next))
+			st.zones.Set(next.origin, next)
+			let v = st.version[0] + 1u64
+			st.version.Set(0, v)
+			v
+		}
+	}
+
+	/// Parses `text` outside the lock and atomically swaps the active zone on success (fail-closed on parse error).
+	pub fun ReloadFromText(self, text: String, defaultOrigin: String) -> U64 ! DnsError {
+		let next = try Zone.Parse(text, defaultOrigin)
+		.Ok(self.Reload(next))
+	}
+
+	/// Registers or replaces a zone under its normalized origin without displacing other origins.
+	pub fun PutZone(self, z: Zone) -> U64 {
+		self.mu.With { st =>
+			st.zones.Set(z.origin, z)
+			if st.primary[0].IsNone() {
+				st.primary.Set(0, .Some(z))
+			}
+			let v = st.version[0] + 1u64
+			st.version.Set(0, v)
+			v
+		}
+	}
+
+	/// Looks up a loaded zone by exact normalized origin.
+	pub fun GetZone(self, origin: String) -> ?Zone {
+		let key = NormalizeDnsName(origin)
+		self.mu.With(st => st.zones.Get(key))
+	}
+
+	/// Finds the most specific loaded zone matching `qname` (longest zone-origin suffix match).
+	pub fun FindZoneForName(self, qname: String) -> ?Zone {
+		let norm = NormalizeDnsName(qname)
+		self.mu.With { st =>
+			var best: ?Zone = .None
+			var bestLen: I64 = -1
+			for orig, z in st.zones {
+				if IsNameInZone(norm, orig) && orig.Len() > bestLen {
+					best = .Some(z)
+					bestLen = orig.Len()
+				}
+			}
+			best
+		}
+	}
+
+	/// Looks up records for `(name, qtype)` in the best-matching loaded zone.
+	pub fun Lookup(self, name: String, qtype: RecordType) -> List[DnsRecord] {
+		match self.FindZoneForName(name) {
+			.Some(z) => z.Lookup(name, qtype)
+			.None => []
+		}
+	}
+
+	/// Resolves a DNS query against the best-matching loaded zone (returns `REFUSED` if no zone matches).
+	pub fun Resolve(self, query: DnsMessage) -> DnsMessage {
+		if query.questions.Len() != 1 {
+			return DnsMessage{
+				txid: query.txid
+				qr: true
+				opcode: query.opcode
+				aa: false
+				tc: false
+				rd: query.rd
+				ra: false
+				z: 0u8
+				rcode: DNS_RCODE_FORMERR
+				questions: query.questions
+				answers: []
+				authorities: []
+				additionals: []
+			}
+		}
+		let q = query.questions[0]
+		match self.FindZoneForName(q.name) {
+			.Some(z) => z.Resolve(query)
+			.None => DnsMessage{
+				txid: query.txid
+				qr: true
+				opcode: query.opcode
+				aa: false
+				tc: false
+				rd: query.rd
+				ra: false
+				z: 0u8
+				rcode: DNS_RCODE_REFUSED
+				questions: [q]
+				answers: []
+				authorities: []
+				additionals: []
+			}
+		}
+	}
+}

@@ -1,0 +1,351 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun SampleMasterZoneText() -> String {
+	#"""
+	; Authoritative test zone covering all 10 RFC 1035 / RFC 8659 RR types
+	$ORIGIN example.com.
+	$TTL 5m
+
+	@ IN SOA ns1.example.com. hostmaster.example.com. (
+		2026010101 ; serial
+		1h         ; refresh
+		15m        ; retry
+		1w         ; expire
+		300        ; minimum
+	)
+		IN NS ns1.example.com.
+		IN NS ns2
+	ns1 3600 IN A 192.0.2.10
+	ns2 IN 3600 A 192.0.2.11
+	www IN A 192.0.2.20
+		IN AAAA 2001:db8::20
+	blog IN CNAME www
+	@ IN MX 10 mail.example.com.
+	@ IN TXT "v=spf1 include:_spf.example.com; ~all" "part2\"quoted\""
+	_sip._tcp IN SRV 10 60 5060 sip.example.com.
+	@ IN CAA 0 issue "letsencrypt.org"
+	20.2.0.192.in-addr.arpa. IN PTR www.example.com.
+	"""#
+}
+
+@Test
+fun TestZoneParseAllTenRecordTypesAndResolve(t: ^testing.Test) {
+	let zone = match Zone.Parse(SampleMasterZoneText(), "") {
+		.Ok(z) => z
+		.Err(e) => {
+			t.Fail("Zone.Parse failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(zone.Origin() == "example.com", "origin mismatch: " + zone.Origin())
+	t.Assert(zone.DefaultTtl() == 300u32, "default TTL should be 300s (5m)")
+	t.Assert(zone.RecordCount() == 13, "expected 13 parsed records, got " + zone.RecordCount().ToString())
+
+	match zone.Serial() {
+		.Some(ser) => t.Assert(ser == 2026010101u32, "unexpected SOA serial")
+		.None => t.Fail("missing parsed SOA")
+	}
+	let nsRecs = zone.Lookup("EXAMPLE.COM.", .NS)
+	t.Assert(nsRecs.Len() == 2, "expected 2 NS records")
+	let aRecs = zone.Lookup("www.example.com", .A)
+	t.Assert(aRecs.Len() == 1 && aRecs[0].FormatIp() ?? "" == "192.0.2.20", "A record mismatch")
+	let aaaaRecs = zone.Lookup("www.example.com.", .AAAA)
+	t.Assert(aaaaRecs.Len() == 1 && aaaaRecs[0].FormatIp() ?? "" == "2001:db8::20", "AAAA record mismatch")
+	let cnameRecs = zone.Lookup("blog.example.com", .CNAME)
+	t.Assert(cnameRecs.Len() == 1, "expected 1 CNAME")
+	let mxRecs = zone.Lookup("example.com", .MX)
+	t.Assert(mxRecs.Len() == 1, "expected 1 MX")
+	let txtRecs = zone.Lookup("example.com", .TXT)
+	t.Assert(txtRecs.Len() == 1, "expected 1 TXT")
+	t.Assert(
+		txtRecs[0].JoinTxt() == #"v=spf1 include:_spf.example.com; ~allpart2"quoted""#,
+		"TXT join mismatch: " + txtRecs[0].JoinTxt(),
+	)
+	let srvRecs = zone.Lookup("_sip._tcp.example.com", .SRV)
+	t.Assert(srvRecs.Len() == 1, "expected 1 SRV")
+	let caaRecs = zone.Lookup("example.com", RecordType.Unknown(DNS_TYPE_CAA))
+	t.Assert(caaRecs.Len() == 1, "expected 1 CAA")
+	match CaaData.FromRecord(caaRecs[0]) {
+		.Ok(caa) => {
+			t.Assert(caa.flags == 0u8 && caa.tag == "issue" && caa.value == "letsencrypt.org", "CAA data mismatch")
+		}
+		.Err(e) => t.Fail("CAA decode failed: " + e.ToString())
+	}
+	let ptrRecs = zone.Lookup("20.2.0.192.in-addr.arpa", .PTR)
+	t.Assert(ptrRecs.Len() == 1, "expected 1 PTR")
+
+	// Authoritative Resolve: CNAME chase, NODATA, NXDOMAIN, out-of-zone REFUSED.
+	let cnameQ = DnsMessage{
+		txid: 1u16
+		qr: false
+		opcode: 0u8
+		aa: false
+		tc: false
+		rd: true
+		ra: false
+		z: 0u8
+		rcode: 0u8
+		questions: [DnsQuestion.New("blog.example.com", .A)]
+		answers: []
+		authorities: []
+		additionals: []
+	}
+	let cnameResp = zone.Resolve(cnameQ)
+	t.Assert(cnameResp.aa && cnameResp.rcode == DNS_RCODE_NOERROR, "CNAME resolve should be AA NOERROR")
+	t.Assert(cnameResp.answers.Len() == 2, "CNAME chase should return CNAME + target A")
+
+	let nxQ = DnsMessage{
+		txid: 2u16
+		qr: false
+		opcode: 0u8
+		aa: false
+		tc: false
+		rd: true
+		ra: false
+		z: 0u8
+		rcode: 0u8
+		questions: [DnsQuestion.New("missing.example.com", .A)]
+		answers: []
+		authorities: []
+		additionals: []
+	}
+	let nxResp = zone.Resolve(nxQ)
+	t.Assert(nxResp.rcode == DNS_RCODE_NXDOMAIN && nxResp.authorities.Len() == 1, "expected NXDOMAIN + SOA")
+
+	let outsideQ = DnsMessage{
+		txid: 3u16
+		qr: false
+		opcode: 0u8
+		aa: false
+		tc: false
+		rd: true
+		ra: false
+		z: 0u8
+		rcode: 0u8
+		questions: [DnsQuestion.New("other.org", .A)]
+		answers: []
+		authorities: []
+		additionals: []
+	}
+	let outsideResp = zone.Resolve(outsideQ)
+	t.Assert(outsideResp.rcode == DNS_RCODE_REFUSED, "out-of-zone query must return REFUSED")
+}
+
+@Test
+fun TestZoneParseMalformedRejections(t: ^testing.Test) {
+	let badCases: List[String] = [
+		"$ORIGIN example.com.\nwww IN A 999.0.2.1\n",
+		"$ORIGIN example.com.\nwww IN A 01.2.3.4\n",
+		"$ORIGIN example.com.\nwww IN AAAA 2001:db8:::1\n",
+		"$ORIGIN example.com.\nwww IN AAAA zzzz::1\n",
+		"$ORIGIN example.com.\nwww -10 IN A 192.0.2.1\n",
+		"$ORIGIN example.com.\nwww 99x IN A 192.0.2.1\n",
+		"$ORIGIN example.com.\nwww CH A 192.0.2.1\n",
+		"$ORIGIN example.com.\nwww BOGUS A 192.0.2.1\n",
+		"$ORIGIN example.com.\nwww IN A 192.0.2.1 192.0.2.2\n",
+		#"$ORIGIN example.com.\#n@ IN CAA 0 bad-tag "ca.example"\#n"#,
+		"$ORIGIN example.com.\n@ IN TXT \"unterminated\n",
+		"$ORIGIN example.com.\n@ IN SOA ns1 hostmaster ( 1 2 3 4 5\n",
+		"$ORIGIN example.com.\n@ IN SOA ns1 hostmaster 1 2 3 4 5 )\n",
+		"relative IN A 192.0.2.1\n",
+	]
+	for bad in badCases {
+		match Zone.Parse(bad, "") {
+			.Ok(_) => t.Fail("expected parse rejection for: " + bad)
+			.Err(_) => {}
+		}
+	}
+}
+
+@Test
+fun TestAxfrRoundtripAndFaultRejections(t: ^testing.Test) {
+	let zone = match Zone.Parse(SampleMasterZoneText(), "") {
+		.Ok(z) => z
+		.Err(e) => {
+			t.Fail("Zone.Parse failed: " + e.ToString())
+			return
+		}
+	}
+	// Force multi-message chunking with 512-byte max message size.
+	let msgs = match EncodeAxfrMessages(zone, 0x2222u16, 512) {
+		.Ok(ms) => ms
+		.Err(e) => {
+			t.Fail("EncodeAxfrMessages failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(msgs.Len() >= 2, "expected multi-message AXFR chunking at 512B budget")
+
+	let stream = match EncodeAxfrTcpStream(zone, 0x2222u16, 512) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("EncodeAxfrTcpStream failed: " + e.ToString())
+			return
+		}
+	}
+	let decoded = match DecodeAxfrTcpStream(stream.AsSlice(), DnsLimits.Default()) {
+		.Ok(z) => z
+		.Err(e) => {
+			t.Fail("DecodeAxfrTcpStream failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(decoded.Origin() == zone.Origin(), "AXFR origin mismatch")
+	t.Assert(decoded.RecordCount() == zone.RecordCount(), "AXFR record count mismatch")
+	t.Assert(decoded.Serial() ?? 0u32 == 2026010101u32, "AXFR SOA serial mismatch")
+
+	// Fault 1: Missing closing SOA must be rejected.
+	let firstMsg = match DecodeMessage(msgs[0].AsSlice()) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("decode first AXFR msg: " + e.ToString())
+			return
+		}
+	}
+	match DecodeAxfrMessages([firstMsg].AsSlice()) {
+		.Ok(_) => t.Fail("AXFR missing closing SOA must fail")
+		.Err(e) => t.Assert(e.Kind() == .InvalidPacket, "expected InvalidPacket for missing closing SOA")
+	}
+
+	// Fault 2: Non-SOA first record must be rejected.
+	let aRecs = zone.Lookup("www.example.com", .A)
+	let badStart = DnsMessage{
+		txid: 1u16
+		qr: true
+		opcode: 0u8
+		aa: true
+		tc: false
+		rd: false
+		ra: false
+		z: 0u8
+		rcode: 0u8
+		questions: []
+		answers: [aRecs[0], zone.SoaRecord() ?? aRecs[0]]
+		authorities: []
+		additionals: []
+	}
+	match DecodeAxfrMessages([badStart].AsSlice()) {
+		.Ok(_) => t.Fail("AXFR with non-SOA first record must fail")
+		.Err(_) => {}
+	}
+
+	// Fault 3: Closing SOA serial mismatch must be rejected.
+	let mismatchedSoa = SoaData{
+		mname: "ns1.example.com"
+		rname: "hostmaster.example.com"
+		serial: 999999u32
+		refresh: 3600u32
+		retry: 900u32
+		expire: 604800u32
+		minimum: 300u32
+	}
+	let badCloseRr = match mismatchedSoa.ToRecord("example.com", 300u32) {
+		.Ok(r) => r
+		.Err(e) => panic e.ToString()
+	}
+	let badCloseMsg = DnsMessage{
+		txid: 1u16
+		qr: true
+		opcode: 0u8
+		aa: true
+		tc: false
+		rd: false
+		ra: false
+		z: 0u8
+		rcode: 0u8
+		questions: []
+		answers: [zone.SoaRecord() ?? badCloseRr, aRecs[0], badCloseRr]
+		authorities: []
+		additionals: []
+	}
+	match DecodeAxfrMessages([badCloseMsg].AsSlice()) {
+		.Ok(_) => t.Fail("AXFR with mismatched closing SOA serial must fail")
+		.Err(_) => {}
+	}
+
+	// Fault 4: Zone without SOA rejected on encode.
+	let noSoaZone = match Zone.Parse("$ORIGIN example.com.\nwww IN A 192.0.2.1\n", "") {
+		.Ok(z) => z
+		.Err(e) => panic e.ToString()
+	}
+	match EncodeAxfrMessages(noSoaZone, 1u16, 4096) {
+		.Ok(_) => t.Fail("AXFR encode without SOA must fail")
+		.Err(_) => {}
+	}
+}
+
+@When(BuildTarget.HAS_THREADS)
+@Test
+fun TestZoneStoreHotReloadConcurrentRace(t: ^testing.Test) {
+	let z1Text = """
+		$ORIGIN dyn.example.
+		$TTL 60
+		@ IN SOA ns1.dyn.example. ops.dyn.example. 100 3600 900 604800 60
+		app IN A 192.0.2.100
+		"""
+	let z2Text = """
+		$ORIGIN dyn.example.
+		$TTL 60
+		@ IN SOA ns1.dyn.example. ops.dyn.example. 200 3600 900 604800 60
+		app IN A 192.0.2.200
+		"""
+	let z1 = match Zone.Parse(z1Text, "") {
+		.Ok(z) => z
+		.Err(e) => panic e.ToString()
+	}
+	let store = ZoneStore.New(z1)
+
+	// Invalid reload must fail closed and preserve snapshot v1.
+	match store.ReloadFromText("$ORIGIN dyn.example.\napp IN A 999.9.9.9\n", "") {
+		.Ok(_) => t.Fail("invalid ReloadFromText must fail")
+		.Err(_) => t.Assert(store.Version() == 1u64, "failed reload must not increment version")
+	}
+
+	let writer = spawn {
+		var i: I64 = 0
+		for i < 80 {
+			let txt = if (i & 1) == 0 { z2Text } else { z1Text }
+			match store.ReloadFromText(txt, "") {
+				.Ok(_) => {}
+				.Err(e) => panic e.ToString()
+			}
+			i += 1
+		}
+		true
+	}
+
+	let readers = List[Task[I64]].WithCapacity(4)
+	var r: I64 = 0
+	for r < 4 {
+		let tk = spawn {
+			var consistent: I64 = 0
+			var k: I64 = 0
+			for k < 200 {
+				if let .Some(snap) = store.Snapshot() {
+					let ser = snap.Serial() ?? 0u32
+					let recs = snap.Lookup("app.dyn.example", .A)
+					let ip = if recs.Len() == 1 {
+						recs[0].FormatIp() ?? ""
+					} else {
+						""
+					}
+					if (ser == 100u32 && ip == "192.0.2.100") || (ser == 200u32 && ip == "192.0.2.200") {
+						consistent += 1
+					}
+				}
+				k += 1
+			}
+			consistent
+		}
+		readers.Push(tk)
+		r += 1
+	}
+
+	t.Assert(writer.Join(), "writer failed")
+	for tk in readers {
+		t.Assert(tk.Join() == 200, "reader observed inconsistent snapshot during hot-reload")
+	}
+	t.Assert(store.Version() == 81u64, "expected final version 81, got " + store.Version().ToString())
+}

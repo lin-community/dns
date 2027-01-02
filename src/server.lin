@@ -1,0 +1,168 @@
+//! Sans-IO DNS server handler traits and DoH (RFC 8484), DoT (RFC 7858), and DoQ (RFC 9250) dispatchers.
+
+/// Trait implemented by authoritative, caching, or policy DNS message handlers.
+pub trait DnsHandler {
+	fun HandleDns(self, query: DnsMessage) -> DnsMessage ! DnsError
+}
+
+/// Authoritative `DnsHandler` backed by a hot-reloadable `ZoneStore`.
+pub struct AuthoritativeHandler {
+	pub store: ZoneStore
+}
+
+def AuthoritativeHandler {
+	/// Creates an `AuthoritativeHandler` serving queries from `store`.
+	pub fun New(store: ZoneStore) -> AuthoritativeHandler {
+		AuthoritativeHandler{ store: store }
+	}
+}
+
+def AuthoritativeHandler: DnsHandler {
+	pub fun HandleDns(self, query: DnsMessage) -> DnsMessage ! DnsError {
+		.Ok(self.store.Resolve(query))
+	}
+}
+
+/// Recursive/authoritative caching `DnsHandler` layering a `DnsCache` in front of an upstream `DnsHandler`.
+pub struct CachingHandler[H] {
+	pub cache: DnsCache
+	pub upstream: H
+	clockMs: () -> I64
+}
+
+def[H] CachingHandler[H] where H: DnsHandler {
+	/// Creates a `CachingHandler` using `clockMs` to obtain current timestamps in milliseconds.
+	pub fun New(cache: DnsCache, upstream: H, clockMs: () -> I64) -> CachingHandler[H] {
+		CachingHandler[H]{ cache: cache; upstream: upstream; clockMs: clockMs }
+	}
+
+	/// Resolves `query` using explicit timestamp `nowMs` (milliseconds), reading and populating `self.cache`.
+	pub fun ResolveAt(self, query: DnsMessage, nowMs: I64) -> DnsMessage ! DnsError {
+		if query.questions.Len() == 1 {
+			let q = query.questions[0]
+			if let .Some(hit) = self.cache.Get(q.name, q.qtype, q.qclass, nowMs) {
+				return .Ok(DnsMessage{
+					txid: query.txid
+					qr: true
+					opcode: query.opcode
+					aa: false
+					tc: false
+					rd: query.rd
+					ra: true
+					z: 0u8
+					rcode: hit.rcode
+					questions: [q]
+					answers: hit.records
+					authorities: hit.authority
+					additionals: []
+				})
+			}
+			let resp = try self.upstream.HandleDns(query)
+			self.cache.PutMessage(q, resp, nowMs)
+			return .Ok(resp)
+		}
+		self.upstream.HandleDns(query)
+	}
+}
+
+def[H] CachingHandler[H]: DnsHandler where H: DnsHandler {
+	pub fun HandleDns(self, query: DnsMessage) -> DnsMessage ! DnsError {
+		let now = self.clockMs
+		self.ResolveAt(query, now())
+	}
+}
+
+fun MinResponseTtl(msg: DnsMessage) -> ?U32 {
+	if msg.answers.Len() == 0 {
+		return .None
+	}
+	var best = msg.answers[0].ttl
+	for rr in msg.answers {
+		if rr.ttl < best {
+			best = rr.ttl
+		}
+	}
+	.Some(best)
+}
+
+/// Dispatches an RFC 8484 DoH HTTP wire request through `handler` and returns the encoded HTTP response.
+pub fun DispatchDoh[H](
+	handler: H,
+	rawHttpReq: Slice[U8],
+	limits: DnsLimits,
+) -> List[U8] ! DnsError where H: DnsHandler {
+	let req = try DecodeDohHttpRequest(rawHttpReq, limits)
+	let dnsQuery = try DecodeMessageWithLimits(req.wireMessage.AsSlice(), limits)
+	let dnsResp = try handler.HandleDns(dnsQuery)
+	let wireResp = try EncodeMessageWithLimits(dnsResp, limits)
+	EncodeDohHttpResponse(DohResponse{
+		statusCode: 200
+		contentType: DOH_CONTENT_TYPE
+		cacheControlMaxAge: MinResponseTtl(dnsResp)
+		wireMessage: wireResp
+	})
+}
+
+// ============================================================================
+// RFC 7858 DNS-over-TLS (DoT) 2-Byte Length-Prefixed Framing & Dispatcher
+// ============================================================================
+
+/// Prepends the RFC 7858 / RFC 1035 §4.2.2 2-byte big-endian length prefix to a DNS wire message.
+pub fun FrameDotMessage(wireMsg: Slice[U8]) -> List[U8] ! DnsError {
+	FrameTcpMessage(wireMsg)
+}
+
+/// Deframes and decodes a single RFC 7858 2-byte length-prefixed DoT DNS message.
+pub fun DeframeDotMessage(framed: Slice[U8], limits: DnsLimits) -> DnsMessage ! DnsError {
+	try limits.Validate()
+	let msgLen = try DecodeTcpLength(framed)
+	if msgLen > limits.maxPacketBytes {
+		return .Err(ErrLimitExceeded("DoT message length exceeds maxPacketBytes"))
+	}
+	if framed.Len() - 2 < msgLen {
+		return .Err(ErrTruncated("DoT message payload truncated"))
+	}
+	if framed.Len() - 2 > msgLen {
+		return .Err(ErrInvalidPacket("DoT frame contains trailing bytes"))
+	}
+	DecodeMessageWithLimits(framed[2..2 + msgLen], limits)
+}
+
+/// Dispatches a 2-byte length-prefixed RFC 7858 DoT request through `handler` and returns the framed reply.
+pub fun DispatchDot[H](handler: H, framedReq: Slice[U8], limits: DnsLimits) -> List[U8] ! DnsError where H: DnsHandler {
+	let query = try DeframeDotMessage(framedReq, limits)
+	let resp = try handler.HandleDns(query)
+	let wire = try EncodeMessageWithLimits(resp, limits)
+	FrameDotMessage(wire.AsSlice())
+}
+
+// ============================================================================
+// RFC 9250 DNS-over-QUIC (DoQ) Framing (2-Byte Length Prefix + ID=0 Rule)
+// ============================================================================
+
+/// Encodes and frames a DNS query for RFC 9250 DoQ transport, strictly enforcing `txid == 0` (§4.2.1).
+pub fun FrameDoqQuery(msg: DnsMessage, limits: DnsLimits) -> List[U8] ! DnsError {
+	if msg.txid != 0u16 {
+		return .Err(ErrInvalidPacket("RFC 9250 §4.2.1: DoQ message ID (txid) MUST be 0"))
+	}
+	let wire = try EncodeMessageWithLimits(msg, limits)
+	FrameTcpMessage(wire.AsSlice())
+}
+
+/// Deframes and decodes an RFC 9250 DoQ stream message, strictly enforcing `txid == 0` (§4.2.1).
+pub fun DeframeDoqQuery(framed: Slice[U8], limits: DnsLimits) -> DnsMessage ! DnsError {
+	let msg = try DeframeDotMessage(framed, limits)
+	if msg.txid != 0u16 {
+		return .Err(ErrInvalidPacket("RFC 9250 §4.2.1: DoQ message ID (txid) MUST be 0"))
+	}
+	.Ok(msg)
+}
+
+/// Dispatches an RFC 9250 DoQ stream request through `handler`, enforcing `txid == 0` on both query and reply.
+pub fun DispatchDoq[H](handler: H, framedReq: Slice[U8], limits: DnsLimits) -> List[U8] ! DnsError where H: DnsHandler {
+	let query = try DeframeDoqQuery(framedReq, limits)
+	var resp = try handler.HandleDns(query)
+	resp.txid = 0u16
+	let wire = try EncodeMessageWithLimits(resp, limits)
+	FrameTcpMessage(wire.AsSlice())
+}

@@ -1,0 +1,396 @@
+//! GeoDNS / GSLB policy router with IPv4/IPv6 CIDR longest-prefix matching, weighted pools,
+//! health failover (fail-closed), and thread-safe atomic health/policy updates.
+
+/// Weighted, health-checked endpoint inside a `GeoPool`.
+pub struct GeoEndpoint {
+	pub id: String
+	pub target: String
+	pub weight: I64 = 1
+	pub healthy: Bool = true
+	pub ttl: U32 = 60u32
+}
+
+/// Named pool of weighted endpoints with optional failover target pool.
+pub struct GeoPool {
+	pub name: String
+	pub endpoints: List[GeoEndpoint]
+	pub fallbackPool: ?String = .None
+}
+
+/// Immutable GeoDNS / GSLB routing policy snapshot.
+pub struct GeoPolicy {
+	pub rules: List[GeoSubnetRule]
+	pub pools: List[GeoPool]
+	pub defaultPool: ?String = .None
+}
+
+/// Result of a successful GeoDNS routing decision.
+pub struct GeoDecision {
+	pub matchedRegion: String
+	pub matchedPrefixLen: I64
+	pub poolName: String
+	pub usedFallback: Bool
+	pub endpoint: GeoEndpoint
+}
+
+struct GeoRouterState {
+	rules: List[GeoSubnetRule]
+	pools: Map[String, GeoPool]
+	defaultPool: List[?String]
+	cursors: Map[String, U64]
+	version: List[U64]
+}
+
+fun ValidateGeoPolicy(policy: GeoPolicy) -> Map[String, GeoPool] ! DnsError {
+	let poolMap: Map[String, GeoPool] = [:]
+	for p in policy.pools {
+		if p.name.Len() == 0 {
+			return .Err(ErrInvalidPacket("GeoPool name must not be empty"))
+		}
+		let eps = List[GeoEndpoint].WithCapacity(p.endpoints.Len())
+		for ep in p.endpoints {
+			if ep.id.Len() == 0 || ep.target.Len() == 0 {
+				return .Err(ErrInvalidPacket("GeoEndpoint id and target must not be empty"))
+			}
+			if ep.weight < 0 {
+				return .Err(ErrInvalidPacket("GeoEndpoint weight must be non-negative"))
+			}
+			eps.Push(ep)
+		}
+		poolMap.Set(p.name, GeoPool{ name: p.name; endpoints: eps; fallbackPool: p.fallbackPool })
+	}
+	for r in policy.rules {
+		if r.region.Len() == 0 {
+			return .Err(ErrInvalidPacket("GeoSubnetRule region must not be empty"))
+		}
+	}
+	.Ok(poolMap)
+}
+
+fun SelectWeightedFromPool(pool: GeoPool, cursor: U64) -> ?GeoEndpoint {
+	var totalWeight: I64 = 0
+	for ep in pool.endpoints {
+		if ep.healthy && ep.weight > 0 {
+			totalWeight += ep.weight
+		}
+	}
+	if totalWeight <= 0 {
+		return .None
+	}
+	let slot = (cursor % totalWeight as U64) as I64
+	var acc: I64 = 0
+	for ep in pool.endpoints {
+		if ep.healthy && ep.weight > 0 {
+			acc += ep.weight
+			if slot < acc {
+				return .Some(ep)
+			}
+		}
+	}
+	.None
+}
+
+fun PickEndpointWithFailover(
+	st: ^GeoRouterState,
+	startPoolName: String,
+	matchedRegion: String,
+	matchedPrefixLen: I64,
+) -> GeoDecision ! DnsError {
+	var curName = startPoolName
+	var usedFallback = false
+	let visited: List[String] = []
+
+	for curName.Len() > 0 {
+		var seen = false
+		for v in visited {
+			if v == curName {
+				seen = true
+				break
+			}
+		}
+		if seen {
+			break
+		}
+		visited.Push(curName)
+		match st.pools.Get(curName) {
+			.Some(pool) => {
+				let curCursor = st.cursors.Get(curName) ?? 0u64
+				if let .Some(ep) = SelectWeightedFromPool(pool, curCursor) {
+					st.cursors.Set(curName, curCursor + 1u64)
+					return .Ok(GeoDecision{
+						matchedRegion: matchedRegion
+						matchedPrefixLen: matchedPrefixLen
+						poolName: curName
+						usedFallback: usedFallback
+						endpoint: ep
+					})
+				}
+				match pool.fallbackPool {
+					.Some(fb) => {
+						curName = fb
+						usedFallback = true
+					}
+					.None => break
+				}
+			}
+			.None => break
+		}
+	}
+
+	if let .Some(defPool) = st.defaultPool[0] {
+		var alreadyTried = false
+		for v in visited {
+			if v == defPool {
+				alreadyTried = true
+				break
+			}
+		}
+		if !alreadyTried {
+			if let .Some(pool) = st.pools.Get(defPool) {
+				let curCursor = st.cursors.Get(defPool) ?? 0u64
+				if let .Some(ep) = SelectWeightedFromPool(pool, curCursor) {
+					st.cursors.Set(defPool, curCursor + 1u64)
+					return .Ok(GeoDecision{
+						matchedRegion: matchedRegion
+						matchedPrefixLen: matchedPrefixLen
+						poolName: defPool
+						usedFallback: true
+						endpoint: ep
+					})
+				}
+			}
+		}
+	}
+	.Err(ErrNetwork("no healthy GeoDNS endpoints available for region: " + matchedRegion))
+}
+
+/// Thread-safe GeoDNS / GSLB policy router with atomic health and policy updates (backed by `Mutex`).
+pub struct GeoDnsRouter {
+	mu: Mutex[GeoRouterState]
+}
+
+def GeoDnsRouter {
+	/// Constructs a `GeoDnsRouter` after validating `policy`.
+	pub fun New(policy: GeoPolicy) -> GeoDnsRouter ! DnsError {
+		let poolMap = try ValidateGeoPolicy(policy)
+		let rulesCopy = List[GeoSubnetRule].WithCapacity(policy.rules.Len())
+		for r in policy.rules {
+			rulesCopy.Push(r)
+		}
+		.Ok(GeoDnsRouter{
+			mu: Mutex[GeoRouterState].New(GeoRouterState{
+				rules: rulesCopy
+				pools: poolMap
+				defaultPool: [policy.defaultPool]
+				cursors: [:]
+				version: [1u64]
+			})
+		})
+	}
+
+	/// Returns the monotonically increasing policy/health revision number.
+	pub fun Version(self) -> U64 {
+		self.mu.With(st => st.version[0])
+	}
+
+	/// Routes a parsed client `GeoIp` using longest-prefix CIDR match, deterministic weighted
+	/// round-robin, and fail-closed health failover.
+	pub fun RouteIp(self, ip: GeoIp) -> GeoDecision ! DnsError {
+		self.mu.With { st =>
+			var bestRegion = ""
+			var bestPrefix: I64 = -1
+			for rule in st.rules {
+				if rule.cidr.prefixLen > bestPrefix && rule.cidr.Matches(ip) {
+					bestPrefix = rule.cidr.prefixLen
+					bestRegion = rule.region
+				}
+			}
+			let startPool = if bestRegion.Len() > 0 {
+				bestRegion
+			} else {
+				st.defaultPool[0] ?? ""
+			}
+			if startPool.Len() == 0 {
+				return Result[GeoDecision, DnsError].Err(ErrNetwork("no GeoDNS region or default pool matched client IP"))
+			}
+			PickEndpointWithFailover(st, startPool, bestRegion, bestPrefix)
+		}
+	}
+
+	/// Parses `clientIp` (IPv4 or IPv6) and routes it via `RouteIp`.
+	pub fun Route(self, clientIp: String) -> GeoDecision ! DnsError {
+		let ip = try GeoIp.Parse(clientIp)
+		self.RouteIp(ip)
+	}
+
+	/// Atomically updates the health status of `endpointId` in `poolName`; returns `true` if found.
+	pub fun SetEndpointHealth(self, poolName: String, endpointId: String, healthy: Bool) -> Bool {
+		self.mu.With { st =>
+			match st.pools.Get(poolName) {
+				.Some(pool) => {
+					var updated = false
+					var i: I64 = 0
+					for i < pool.endpoints.Len() {
+						let ep = pool.endpoints[i]
+						if ep.id == endpointId {
+							pool.endpoints.Set(i, GeoEndpoint{
+								id: ep.id
+								target: ep.target
+								weight: ep.weight
+								healthy: healthy
+								ttl: ep.ttl
+							})
+							updated = true
+							break
+						}
+						i += 1
+					}
+					if updated {
+						st.version.Set(0, st.version[0] + 1u64)
+					}
+					updated
+				}
+				.None => false
+			}
+		}
+	}
+
+	/// Atomically updates the weight of `endpointId` in `poolName`; rejects negative weights.
+	pub fun SetEndpointWeight(self, poolName: String, endpointId: String, weight: I64) -> Bool ! DnsError {
+		if weight < 0 {
+			return .Err(ErrInvalidPacket("GeoEndpoint weight must be non-negative"))
+		}
+		let changed = self.mu.With { st =>
+			match st.pools.Get(poolName) {
+				.Some(pool) => {
+					var updated = false
+					var i: I64 = 0
+					for i < pool.endpoints.Len() {
+						let ep = pool.endpoints[i]
+						if ep.id == endpointId {
+							pool.endpoints.Set(i, GeoEndpoint{
+								id: ep.id
+								target: ep.target
+								weight: weight
+								healthy: ep.healthy
+								ttl: ep.ttl
+							})
+							updated = true
+							break
+						}
+						i += 1
+					}
+					if updated {
+						st.version.Set(0, st.version[0] + 1u64)
+					}
+					updated
+				}
+				.None => false
+			}
+		}
+		.Ok(changed)
+	}
+
+	/// Validates `next` outside the lock and atomically swaps the routing policy (fail-closed on invalid policy).
+	pub fun UpdatePolicy(self, next: GeoPolicy) -> U64 ! DnsError {
+		let poolMap = try ValidateGeoPolicy(next)
+		let rulesCopy = List[GeoSubnetRule].WithCapacity(next.rules.Len())
+		for r in next.rules {
+			rulesCopy.Push(r)
+		}
+		let newVer = self.mu.With { st =>
+			st.rules.Clear()
+			for r in rulesCopy {
+				st.rules.Push(r)
+			}
+			st.pools.Clear()
+			for k, v in poolMap {
+				st.pools.Set(k, v)
+			}
+			st.defaultPool.Set(0, next.defaultPool)
+			st.cursors.Clear()
+			let v = st.version[0] + 1u64
+			st.version.Set(0, v)
+			v
+		}
+		.Ok(newVer)
+	}
+
+	/// Resolves a DNS `A`, `AAAA`, or `CNAME` query using GeoDNS routing for `clientIp`.
+	/// Fails closed with `SERVFAIL` when no healthy endpoint is available.
+	pub fun ResolveDns(self, query: DnsMessage, clientIp: String) -> DnsMessage ! DnsError {
+		if query.questions.Len() != 1 {
+			return .Err(ErrInvalidPacket("GeoDnsRouter.ResolveDns requires exactly 1 question"))
+		}
+		let q = query.questions[0]
+		let decision = match self.Route(clientIp) {
+			.Ok(d) => d
+			.Err(_) => return .Ok(DnsMessage{
+				txid: query.txid
+				qr: true
+				opcode: query.opcode
+				aa: true
+				tc: false
+				rd: query.rd
+				ra: false
+				z: 0u8
+				rcode: DNS_RCODE_SERVFAIL
+				questions: [q]
+				answers: []
+				authorities: []
+				additionals: []
+			})
+		}
+		let answers: List[DnsRecord] = []
+		let qname = NormalizeDnsName(q.name)
+		match q.qtype {
+			.A => {
+				if let .Ok(v4) = ParseIpv4(decision.endpoint.target) {
+					answers.Push(DnsRecord{
+						name: qname
+						rtype: .A
+						rclass: DNS_CLASS_IN
+						ttl: decision.endpoint.ttl
+						data: .A(v4)
+					})
+				}
+			}
+			.AAAA => {
+				if let .Ok(v6) = ParseIpv6(decision.endpoint.target) {
+					answers.Push(DnsRecord{
+						name: qname
+						rtype: .AAAA
+						rclass: DNS_CLASS_IN
+						ttl: decision.endpoint.ttl
+						data: .AAAA(v6)
+					})
+				}
+			}
+			.CNAME => {
+				answers.Push(DnsRecord{
+					name: qname
+					rtype: .CNAME
+					rclass: DNS_CLASS_IN
+					ttl: decision.endpoint.ttl
+					data: .CNAME(NormalizeDnsName(decision.endpoint.target))
+				})
+			}
+			_ => {}
+		}
+		.Ok(DnsMessage{
+			txid: query.txid
+			qr: true
+			opcode: query.opcode
+			aa: true
+			tc: false
+			rd: query.rd
+			ra: false
+			z: 0u8
+			rcode: DNS_RCODE_NOERROR
+			questions: [q]
+			answers: answers
+			authorities: []
+			additionals: []
+		})
+	}
+}

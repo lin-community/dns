@@ -1,0 +1,182 @@
+//! RFC 6762 Multicast DNS (mDNS) `.local` responder, QM/QU question bits, and cache-flush bit helpers.
+
+/// Standard RFC 6762 mDNS UDP port (`5353`).
+pub const MDNS_PORT: U16 = 5353u16
+
+/// Standard RFC 6762 mDNS IPv4 link-local multicast group.
+pub const MDNS_IPV4_GROUP: String = "224.0.0.251"
+
+/// Standard RFC 6762 mDNS IPv6 link-local multicast group.
+pub const MDNS_IPV6_GROUP: String = "ff02::fb"
+
+/// Top bit of QCLASS in mDNS questions requesting a unicast response (`QU = 1`, `QM = 0`, RFC 6762 §5.4).
+pub const MDNS_QU_BIT: U16 = 0x8000u16
+
+/// Top bit of RCLASS in mDNS answer records indicating a unique record cache-flush (RFC 6762 §10.2).
+pub const MDNS_CACHE_FLUSH_BIT: U16 = 0x8000u16
+
+/// Returns `true` iff `name` is `"local"` or a subdomain of `.local` (case-insensitive, trailing-dot ignored).
+pub fun IsMdnsLocalName(name: String) -> Bool {
+	let norm = NormalizeDnsName(name)
+	if norm == "local" {
+		return true
+	}
+	norm.Len() > 6 && norm.EndsWith(".local")
+}
+
+/// Returns `true` if `q` sets the RFC 6762 §5.4 unicast-response (`QU`) bit.
+pub fun IsMdnsUnicastQuestion(q: DnsQuestion) -> Bool {
+	(q.qclass & MDNS_QU_BIT) != 0u16
+}
+
+/// Returns the 15-bit DNS class of an mDNS question with the `QU` bit masked off.
+pub fun MdnsQuestionClass(q: DnsQuestion) -> U16 {
+	q.qclass & 0x7FFFu16
+}
+
+/// Returns `true` if `rr` sets the RFC 6762 §10.2 cache-flush bit in `rclass`.
+pub fun HasMdnsCacheFlush(rr: DnsRecord) -> Bool {
+	(rr.rclass & MDNS_CACHE_FLUSH_BIT) != 0u16
+}
+
+/// Returns the 15-bit DNS class of an mDNS resource record with the cache-flush bit masked off.
+pub fun MdnsRecordClass(rr: DnsRecord) -> U16 {
+	rr.rclass & 0x7FFFu16
+}
+
+/// Constructs an RFC 6762 `.local` mDNS question with `QU` (unicast) or `QM` (multicast) bit set.
+pub fun MakeMdnsQuestion(name: String, qtype: RecordType, unicastResponse: Bool) -> DnsQuestion ! DnsError {
+	if !IsMdnsLocalName(name) {
+		return .Err(ErrInvalidPacket("mDNS question name must end with .local: " + name))
+	}
+	let qclass = if unicastResponse {
+		DNS_CLASS_IN | MDNS_QU_BIT
+	} else {
+		DNS_CLASS_IN
+	}
+	.Ok(DnsQuestion{ name: NormalizeDnsName(name); qtype: qtype; qclass: qclass })
+}
+
+/// Output of `MdnsResponder.HandleQuery`, indicating whether to send via unicast (`QU`) or multicast (`QM`).
+pub struct MdnsReply {
+	pub message: DnsMessage
+	pub unicast: Bool
+}
+
+struct MdnsMatchResult {
+	answers: List[DnsRecord]
+	unicast: Bool
+}
+
+struct MdnsResponderState {
+	records: List[DnsRecord]
+}
+
+/// Thread-safe Sans-IO RFC 6762 mDNS `.local` responder supporting QM/QU routing and cache-flush records.
+pub struct MdnsResponder {
+	mu: Mutex[MdnsResponderState]
+}
+
+def MdnsResponder {
+	/// Creates an empty `MdnsResponder`.
+	pub fun New() -> MdnsResponder {
+		MdnsResponder{ mu: Mutex[MdnsResponderState].New(MdnsResponderState{ records: [] }) }
+	}
+
+	/// Registers a `.local` resource record, optionally setting the RFC 6762 §10.2 cache-flush bit for unique records.
+	/// Rejects non-`.local` domain names.
+	pub fun Register(self, record: DnsRecord, unique: Bool) -> Unit ! DnsError {
+		let normName = NormalizeDnsName(record.name)
+		if !IsMdnsLocalName(normName) {
+			return .Err(ErrInvalidPacket("mDNS responder only accepts .local names: " + record.name))
+		}
+		try ValidateDomainNameText(normName)
+		let baseClass = record.rclass & 0x7FFFu16
+		let effClass = if unique {
+			baseClass | MDNS_CACHE_FLUSH_BIT
+		} else {
+			baseClass
+		}
+		let rr = DnsRecord{
+			name: normName
+			rtype: record.rtype
+			rclass: effClass
+			ttl: record.ttl
+			data: record.data
+		}
+		self.mu.With { st =>
+			st.records.Push(rr)
+			.()
+		}
+		.Ok(.())
+	}
+
+	/// Returns the number of registered `.local` records.
+	pub fun RecordCount(self) -> I64 {
+		self.mu.With(st => st.records.Len())
+	}
+
+	/// Handles an incoming mDNS query message per RFC 6762.
+	/// Rejects non-query messages, empty question sections, and non-`.local` questions.
+	/// Returns `.None` when no registered `.local` record matches, or `.Some(MdnsReply)` with `unicast` reflecting QU/QM.
+	pub fun HandleQuery(self, query: DnsMessage) -> ?MdnsReply ! DnsError {
+		if query.qr {
+			return .Err(ErrInvalidPacket("mDNS HandleQuery expects a query message (QR=0)"))
+		}
+		if query.questions.Len() == 0 {
+			return .Err(ErrInvalidPacket("mDNS query contains no questions"))
+		}
+		for q in query.questions {
+			if !IsMdnsLocalName(q.name) {
+				return .Err(ErrInvalidPacket("mDNS rejects non-.local query name: " + q.name))
+			}
+		}
+
+		let matched = self.mu.With { st =>
+			let out: List[DnsRecord] = []
+			var wantUnicast = false
+			for q in query.questions {
+				let qname = NormalizeDnsName(q.name)
+				let qclass = MdnsQuestionClass(q)
+				let qcode = q.qtype.Code()
+				let isQu = IsMdnsUnicastQuestion(q)
+				for rr in st.records {
+					let rclass = MdnsRecordClass(rr)
+					let classMatch = qclass == 255u16 || rclass == qclass
+					let typeMatch = qcode == DNS_TYPE_ANY || rr.rtype.Code() == qcode
+					if rr.name == qname && classMatch && typeMatch {
+						out.Push(rr)
+						if isQu {
+							wantUnicast = true
+						}
+					}
+				}
+			}
+			MdnsMatchResult{ answers: out; unicast: wantUnicast }
+		}
+
+		let answers = matched.answers
+		let unicast = matched.unicast
+		if answers.Len() == 0 {
+			return .Ok(.None)
+		}
+		// RFC 6762 §18.1: multicast responses MUST use ID=0; unicast responses preserve legacy query ID if non-zero.
+		let respTxid = if unicast { query.txid } else { 0u16 }
+		let resp = DnsMessage{
+			txid: respTxid
+			qr: true
+			opcode: 0u8
+			aa: true
+			tc: false
+			rd: false
+			ra: false
+			z: 0u8
+			rcode: DNS_RCODE_NOERROR
+			questions: []
+			answers: answers
+			authorities: []
+			additionals: []
+		}
+		.Ok(.Some(MdnsReply{ message: resp; unicast: unicast }))
+	}
+}

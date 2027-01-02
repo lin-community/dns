@@ -1,0 +1,236 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun MakeBenchZoneStore() -> ZoneStore {
+	let text = """
+		$ORIGIN bench.example.
+		$TTL 300
+		@ IN SOA ns1.bench.example. ops.bench.example. 2026010101 3600 900 604800 60
+		@ IN NS ns1.bench.example.
+		api IN A 192.0.2.10
+		api IN AAAA 2001:db8::10
+		web IN A 192.0.2.20
+		edge IN CNAME api.bench.example.
+		"""
+	let z = match Zone.Parse(text, "") {
+		.Ok(parsed) => parsed
+		.Err(e) => panic e.ToString()
+	}
+	ZoneStore.New(z)
+}
+
+@Bench
+fun BenchZoneLookup(b: ^testing.Bench) {
+	let store = MakeBenchZoneStore()
+	let z = match store.Snapshot() {
+		.Some(s) => s
+		.None => panic "missing snapshot"
+	}
+	let names: List[String] = [
+		"api.bench.example", "web.bench.example", "API.BENCH.EXAMPLE.", "edge.bench.example",
+	]
+	let idx: List[I64] = [0]
+	b.Iter { =>
+		let i = idx[0]
+		let recs = z.Lookup(names[i & 3], .A)
+		idx.Set(0, i + 1)
+		b.Keep(recs.Len())
+	}
+}
+
+@Bench
+fun BenchCacheLookup(b: ^testing.Bench) {
+	let cache = match DnsCache.New(128) {
+		.Ok(c) => c
+		.Err(e) => panic e.ToString()
+	}
+	var ip = Array[U8, 4].Zero()
+	ip[0] = 192u8
+	ip[1] = 0u8
+	ip[2] = 2u8
+	ip[3] = 10u8
+	let rr = DnsRecord{
+		name: "api.bench.example"
+		rtype: .A
+		rclass: DNS_CLASS_IN
+		ttl: 300u32
+		data: .A(ip)
+	}
+	cache.Put("api.bench.example", .A, DNS_CLASS_IN, [rr], 1000)
+	b.Iter { =>
+		let hit = cache.Get("api.bench.example", .A, DNS_CLASS_IN, 2000)
+		b.Keep(hit.IsSome())
+	}
+}
+
+@Bench
+fun BenchDohDispatch(b: ^testing.Bench) {
+	let handler = AuthoritativeHandler.New(MakeBenchZoneStore())
+	let limits = DnsLimits.Default()
+	let qWire = match EncodeQuery(0x1234u16, "api.bench.example", .A) {
+		.Ok(w) => w
+		.Err(e) => panic e.ToString()
+	}
+	let httpReq = match EncodeDohHttpRequest("dns.bench.example", "/dns-query", qWire.AsSlice()) {
+		.Ok(r) => r
+		.Err(e) => panic e.ToString()
+	}
+	b.SetBytes(httpReq.Len())
+	b.Iter { =>
+		let resp = match DispatchDoh(handler, httpReq.AsSlice(), limits) {
+			.Ok(r) => r
+			.Err(e) => panic e.ToString()
+		}
+		b.Keep(resp.Len())
+	}
+}
+
+@Bench
+fun BenchDotDispatch(b: ^testing.Bench) {
+	let handler = AuthoritativeHandler.New(MakeBenchZoneStore())
+	let limits = DnsLimits.Default()
+	let qWire = match EncodeQuery(0x1234u16, "api.bench.example", .A) {
+		.Ok(w) => w
+		.Err(e) => panic e.ToString()
+	}
+	let framed = match FrameDotMessage(qWire.AsSlice()) {
+		.Ok(f) => f
+		.Err(e) => panic e.ToString()
+	}
+	b.SetBytes(framed.Len())
+	b.Iter { =>
+		let resp = match DispatchDot(handler, framed.AsSlice(), limits) {
+			.Ok(r) => r
+			.Err(e) => panic e.ToString()
+		}
+		b.Keep(resp.Len())
+	}
+}
+
+@Bench
+fun BenchDoqDispatch(b: ^testing.Bench) {
+	let handler = AuthoritativeHandler.New(MakeBenchZoneStore())
+	let limits = DnsLimits.Default()
+	let msg = DnsMessage{
+		txid: 0u16
+		qr: false
+		opcode: 0u8
+		aa: false
+		tc: false
+		rd: true
+		ra: false
+		z: 0u8
+		rcode: 0u8
+		questions: [DnsQuestion.New("api.bench.example", .A)]
+		answers: []
+		authorities: []
+		additionals: []
+	}
+	let framed = match FrameDoqQuery(msg, limits) {
+		.Ok(f) => f
+		.Err(e) => panic e.ToString()
+	}
+	b.SetBytes(framed.Len())
+	b.Iter { =>
+		let resp = match DispatchDoq(handler, framed.AsSlice(), limits) {
+			.Ok(r) => r
+			.Err(e) => panic e.ToString()
+		}
+		b.Keep(resp.Len())
+	}
+}
+
+@Bench
+fun BenchGeoDnsRoute(b: ^testing.Bench) {
+	let r0 = match GeoSubnetRule.FromCidr("0.0.0.0/0", "global") {
+		.Ok(r) => r
+		.Err(e) => panic e.ToString()
+	}
+	let r1 = match GeoSubnetRule.FromCidr("10.0.0.0/8", "us") {
+		.Ok(r) => r
+		.Err(e) => panic e.ToString()
+	}
+	let r2 = match GeoSubnetRule.FromCidr("10.20.0.0/16", "us-east") {
+		.Ok(r) => r
+		.Err(e) => panic e.ToString()
+	}
+	let r3 = match GeoSubnetRule.FromCidr("2001:db8:abcd::/48", "eu-central") {
+		.Ok(r) => r
+		.Err(e) => panic e.ToString()
+	}
+	let router = match GeoDnsRouter.New(GeoPolicy{
+		rules: [r0, r1, r2, r3]
+		pools: [
+			GeoPool{
+				name: "us-east"
+				endpoints: [
+					GeoEndpoint{
+						id: "e1"
+						target: "198.51.100.1"
+						weight: 3
+						healthy: true
+						ttl: 30u32
+					},
+					GeoEndpoint{
+						id: "e2"
+						target: "198.51.100.2"
+						weight: 1
+						healthy: true
+						ttl: 30u32
+					},
+				]
+				fallbackPool: .Some("global")
+			},
+			GeoPool{
+				name: "eu-central"
+				endpoints: [
+					GeoEndpoint{
+						id: "eu1"
+						target: "2001:db8:2::1"
+						weight: 1
+						healthy: true
+						ttl: 30u32
+					},
+				]
+				fallbackPool: .Some("global")
+			},
+			GeoPool{
+				name: "global"
+				endpoints: [
+					GeoEndpoint{
+						id: "g1"
+						target: "203.0.113.1"
+						weight: 1
+						healthy: true
+						ttl: 60u32
+					},
+				]
+				fallbackPool: .None
+			},
+		]
+		defaultPool: .Some("global")
+	}) {
+		.Ok(r) => r
+		.Err(e) => panic e.ToString()
+	}
+	let ip1 = match GeoIp.Parse("10.20.42.7") {
+		.Ok(ip) => ip
+		.Err(e) => panic e.ToString()
+	}
+	let ip2 = match GeoIp.Parse("2001:db8:abcd:1::42") {
+		.Ok(ip) => ip
+		.Err(e) => panic e.ToString()
+	}
+	let ips: List[GeoIp] = [ip1, ip2]
+	let idx: List[I64] = [0]
+	b.Iter { =>
+		let i = idx[0]
+		let dec = match router.RouteIp(ips[i & 1]) {
+			.Ok(d) => d
+			.Err(e) => panic e.ToString()
+		}
+		idx.Set(0, i + 1)
+		b.Keep(dec.matchedPrefixLen)
+	}
+}

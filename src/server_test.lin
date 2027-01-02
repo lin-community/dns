@@ -1,0 +1,467 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun MakeTestARecord(name: String, ttl: U32, d: U8) -> DnsRecord {
+	var ip = Array[U8, 4].Zero()
+	ip[0] = 192u8
+	ip[1] = 0u8
+	ip[2] = 2u8
+	ip[3] = d
+	DnsRecord{
+		name: name
+		rtype: .A
+		rclass: DNS_CLASS_IN
+		ttl: ttl
+		data: .A(ip)
+	}
+}
+
+fun MakeTestQuery(txid: U16, name: String, qtype: RecordType) -> DnsMessage {
+	DnsMessage{
+		txid: txid
+		qr: false
+		opcode: 0u8
+		aa: false
+		tc: false
+		rd: true
+		ra: false
+		z: 0u8
+		rcode: 0u8
+		questions: [DnsQuestion.New(name, qtype)]
+		answers: []
+		authorities: []
+		additionals: []
+	}
+}
+
+struct TestBox {
+	vals: List[I64]
+}
+
+struct CountingHandler {
+	store: ZoneStore
+	calls: Mutex[TestBox]
+}
+
+def CountingHandler: DnsHandler {
+	pub fun HandleDns(self, query: DnsMessage) -> DnsMessage ! DnsError {
+		_ = self.calls.With { c =>
+			c.vals.Set(0, c.vals[0] + 1)
+			.()
+		}
+		.Ok(self.store.Resolve(query))
+	}
+}
+
+@Test
+fun TestDnsCacheExpiryNegativeAndLruEviction(t: ^testing.Test) {
+	let cache = match DnsCache.New(3) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("DnsCache.New failed: " + e.ToString())
+			return
+		}
+	}
+
+	// Positive cache + TTL countdown + expiration.
+	cache.Put("a.example.com.", .A, DNS_CLASS_IN, [MakeTestARecord("a.example.com", 10u32, 1u8)], 1000)
+	match cache.Get("A.EXAMPLE.COM", .A, DNS_CLASS_IN, 4500) {
+		.Some(hit) => {
+			t.Assert(!hit.negative && hit.rcode == DNS_RCODE_NOERROR, "expected positive hit")
+			t.Assert(
+				hit.remainingTtlSec == 7u32,
+				"expected 7s remaining TTL, got " + (hit.remainingTtlSec as I64).ToString(),
+			)
+			t.Assert(hit.records.Len() == 1 && hit.records[0].ttl == 7u32, "record TTL should count down")
+		}
+		.None => t.Fail("expected cache hit at t=4500ms")
+	}
+	// Expired at t=11000ms (1000 + 10*1000).
+	t.Assert(cache.Get("a.example.com", .A, DNS_CLASS_IN, 11000).IsNone(), "entry must expire at t=11000ms")
+
+	// Negative NXDOMAIN caching bounded by SOA minimum (20s).
+	let soa = SoaData{
+		mname: "ns1.example.com"
+		rname: "ops.example.com"
+		serial: 1u32
+		refresh: 3600u32
+		retry: 900u32
+		expire: 604800u32
+		minimum: 20u32
+	}
+	let soaRr = match soa.ToRecord("example.com", 60u32) {
+		.Ok(r) => r
+		.Err(e) => panic e.ToString()
+	}
+	cache.PutNegative("nx.example.com", .A, DNS_CLASS_IN, DNS_RCODE_NXDOMAIN, .Some(soaRr), 0u32, 20000)
+	match cache.Get("nx.example.com", .A, DNS_CLASS_IN, 30000) {
+		.Some(hit) => {
+			t.Assert(hit.negative && hit.rcode == DNS_RCODE_NXDOMAIN, "expected negative NXDOMAIN hit")
+			t.Assert(hit.remainingTtlSec == 10u32, "expected 10s negative TTL remaining")
+		}
+		.None => t.Fail("expected negative cache hit at t=30000ms")
+	}
+	t.Assert(cache.Get("nx.example.com", .A, DNS_CLASS_IN, 40000).IsNone(), "negative entry must expire at t=40000ms")
+
+	// LRU max-entries eviction (capacity = 3).
+	cache.Clear()
+	cache.Put("k1.test", .A, DNS_CLASS_IN, [MakeTestARecord("k1.test", 60u32, 1u8)], 50000)
+	cache.Put("k2.test", .A, DNS_CLASS_IN, [MakeTestARecord("k2.test", 60u32, 2u8)], 50000)
+	cache.Put("k3.test", .A, DNS_CLASS_IN, [MakeTestARecord("k3.test", 60u32, 3u8)], 50000)
+	// Touch k1 so k2 becomes least-recently-used.
+	t.Assert(cache.Get("k1.test", .A, DNS_CLASS_IN, 50100).IsSome(), "k1 touch failed")
+	cache.Put("k4.test", .A, DNS_CLASS_IN, [MakeTestARecord("k4.test", 60u32, 4u8)], 50200)
+	t.Assert(cache.Len() == 3, "cache length must not exceed maxEntries")
+	t.Assert(cache.Get("k2.test", .A, DNS_CLASS_IN, 50300).IsNone(), "LRU victim k2 must be evicted")
+	t.Assert(cache.Get("k1.test", .A, DNS_CLASS_IN, 50300).IsSome(), "k1 must remain")
+	t.Assert(cache.Get("k4.test", .A, DNS_CLASS_IN, 50300).IsSome(), "k4 must remain")
+	let stats = cache.Stats()
+	t.Assert(stats.evictions >= 1u64 && stats.expirations >= 2u64 && stats.negativeHits >= 1u64, "cache stats mismatch")
+}
+
+@Test
+fun TestCachingHandlerAndDoHDotDoqDispatch(t: ^testing.Test) {
+	let zone = match Zone.Parse(
+		"""
+		$ORIGIN svc.example.
+		$TTL 120
+		@ IN SOA ns1.svc.example. ops.svc.example. 42 3600 900 604800 60
+		api IN A 192.0.2.55
+		""",
+		"",
+	) {
+		.Ok(z) => z
+		.Err(e) => panic e.ToString()
+	}
+	let store = ZoneStore.New(zone)
+	let cache = match DnsCache.New(64) {
+		.Ok(c) => c
+		.Err(e) => panic e.ToString()
+	}
+	let counter = Mutex[TestBox].New(TestBox{ vals: [0] })
+	let upstream = CountingHandler{ store: store; calls: counter }
+	let clockBox = Mutex[TestBox].New(TestBox{ vals: [100000] })
+	let handler = CachingHandler[CountingHandler].New(cache, upstream, => clockBox.With(c => c.vals[0]))
+	let limits = DnsLimits.Default()
+
+	// 1. DoH POST dispatch (populates cache; upstream calls == 1).
+	let qWire = match EncodeQuery(0x1111u16, "api.svc.example", .A) {
+		.Ok(w) => w
+		.Err(e) => panic e.ToString()
+	}
+	let dohPostReq = match EncodeDohHttpRequest("dns.svc.example", "/dns-query", qWire.AsSlice()) {
+		.Ok(r) => r
+		.Err(e) => panic e.ToString()
+	}
+	let dohPostRespRaw = match DispatchDoh(handler, dohPostReq.AsSlice(), limits) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("DispatchDoh POST failed: " + e.ToString())
+			return
+		}
+	}
+	let dohPostResp = match DecodeDohHttpResponse(dohPostRespRaw.AsSlice(), limits) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("DecodeDohHttpResponse failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(dohPostResp.statusCode == 200 && dohPostResp.contentType == DOH_CONTENT_TYPE, "DoH HTTP 200 mismatch")
+	t.Assert(dohPostResp.cacheControlMaxAge ?? 0u32 == 120u32, "DoH Cache-Control max-age mismatch")
+	let postDns = match DecodeMessage(dohPostResp.wireMessage.AsSlice()) {
+		.Ok(m) => m
+		.Err(e) => panic e.ToString()
+	}
+	t.Assert(
+		postDns.answers.Len() == 1 && postDns.answers[0].FormatIp() ?? "" == "192.0.2.55",
+		"DoH POST answer mismatch",
+	)
+
+	// 2. DoH GET dispatch (served from cache; upstream calls remains 1).
+	let dohGetReq = match EncodeDohGetHttpRequest("dns.svc.example", "/dns-query", qWire.AsSlice()) {
+		.Ok(r) => r
+		.Err(e) => panic e.ToString()
+	}
+	let dohGetRespRaw = match DispatchDoh(handler, dohGetReq.AsSlice(), limits) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("DispatchDoh GET failed: " + e.ToString())
+			return
+		}
+	}
+	let dohGetResp = match DecodeDohHttpResponse(dohGetRespRaw.AsSlice(), limits) {
+		.Ok(r) => r
+		.Err(e) => panic e.ToString()
+	}
+	t.Assert(dohGetResp.statusCode == 200, "DoH GET status mismatch")
+	t.Assert(counter.With(c => c.vals[0]) == 1, "second query should hit DnsCache")
+
+	// 3. DoT (RFC 7858) 2-byte length-prefixed framing & dispatch.
+	let dotReq = match FrameDotMessage(qWire.AsSlice()) {
+		.Ok(f) => f
+		.Err(e) => panic e.ToString()
+	}
+	let dotRespFramed = match DispatchDot(handler, dotReq.AsSlice(), limits) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("DispatchDot failed: " + e.ToString())
+			return
+		}
+	}
+	let dotResp = match DeframeDotMessage(dotRespFramed.AsSlice(), limits) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("DeframeDotMessage failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(dotResp.txid == 0x1111u16 && dotResp.answers.Len() == 1, "DoT response mismatch")
+
+	// 4. DoQ (RFC 9250) framing & ID=0 validation.
+	let doqQueryMsg = MakeTestQuery(0u16, "api.svc.example", .A)
+	let doqFramed = match FrameDoqQuery(doqQueryMsg, limits) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("FrameDoqQuery(txid=0) failed: " + e.ToString())
+			return
+		}
+	}
+	let doqRespFramed = match DispatchDoq(handler, doqFramed.AsSlice(), limits) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("DispatchDoq failed: " + e.ToString())
+			return
+		}
+	}
+	let doqResp = match DeframeDoqQuery(doqRespFramed.AsSlice(), limits) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("DeframeDoqQuery failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(doqResp.txid == 0u16 && doqResp.answers.Len() == 1, "DoQ response must have txid=0 and 1 answer")
+
+	// RFC 9250 §4.2.1: non-zero txid MUST be rejected by FrameDoqQuery, DeframeDoqQuery, and DispatchDoq.
+	match FrameDoqQuery(MakeTestQuery(0x1234u16, "api.svc.example", .A), limits) {
+		.Ok(_) => t.Fail("FrameDoqQuery must reject non-zero txid")
+		.Err(e) => t.Assert(e.Kind() == .InvalidPacket, "expected InvalidPacket for non-zero DoQ txid")
+	}
+	match DeframeDoqQuery(dotReq.AsSlice(), limits) {
+		.Ok(_) => t.Fail("DeframeDoqQuery must reject non-zero txid")
+		.Err(e) => t.Assert(e.Kind() == .InvalidPacket, "expected InvalidPacket on DeframeDoqQuery")
+	}
+	match DispatchDoq(handler, dotReq.AsSlice(), limits) {
+		.Ok(_) => t.Fail("DispatchDoq must reject non-zero txid")
+		.Err(e) => t.Assert(e.Kind() == .InvalidPacket, "expected InvalidPacket on DispatchDoq")
+	}
+
+	// DoH / DoT framing fault rejections.
+	let badPost = "POST /dns-query HTTP/1.1\r\nContent-Type: text/plain\r\nContent-Length: 4\r\n\r\ntest"
+	match DecodeDohHttpRequest(badPost.Bytes(), limits) {
+		.Ok(_) => t.Fail("DoH POST with wrong Content-Type must fail")
+		.Err(_) => {}
+	}
+	let badGet = "GET /dns-query?dns=abc= HTTP/1.1\r\nHost: x\r\n\r\n"
+	match DecodeDohHttpRequest(badGet.Bytes(), limits) {
+		.Ok(_) => t.Fail("DoH GET with padded base64url must fail")
+		.Err(_) => {}
+	}
+	let extraTrail = List[U8].WithCapacity(dotReq.Len() + 1)
+	extraTrail.AppendSlice(dotReq.AsSlice())
+	extraTrail.Push(0u8)
+	match DeframeDotMessage(extraTrail.AsSlice(), limits) {
+		.Ok(_) => t.Fail("DoT frame with trailing bytes must fail")
+		.Err(_) => {}
+	}
+}
+
+@Test
+fun TestMdnsLocalResponderAndNonLocalRejection(t: ^testing.Test) {
+	let mdns = MdnsResponder.New()
+	t.Assert(IsMdnsLocalName("printer.local") && IsMdnsLocalName("PRINTER.LOCAL."), "expected .local true")
+	t.Assert(!IsMdnsLocalName("example.com") && !IsMdnsLocalName("notlocal"), "expected non-.local false")
+
+	// Register unique .local record (sets cache-flush bit) and shared PTR record (clears cache-flush bit).
+	match mdns.Register(MakeTestARecord("printer.local.", 120u32, 88u8), true) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("mDNS Register .local failed: " + e.ToString())
+			return
+		}
+	}
+	let ptrRr = DnsRecord{
+		name: "_ipp._tcp.local"
+		rtype: .PTR
+		rclass: DNS_CLASS_IN
+		ttl: 4500u32
+		data: .PTR("printer._ipp._tcp.local")
+	}
+	match mdns.Register(ptrRr, false) {
+		.Ok(_) => {}
+		.Err(e) => panic e.ToString()
+	}
+
+	// Non-.local registration and question construction must fail.
+	match mdns.Register(MakeTestARecord("example.com", 60u32, 1u8), true) {
+		.Ok(_) => t.Fail("mDNS Register must reject non-.local")
+		.Err(_) => {}
+	}
+	match MakeMdnsQuestion("example.com", .A, false) {
+		.Ok(_) => t.Fail("MakeMdnsQuestion must reject non-.local")
+		.Err(_) => {}
+	}
+
+	// QM (multicast) query matches unique A record with cache-flush bit set and unicast=false.
+	let qm = match MakeMdnsQuestion("printer.local", .A, false) {
+		.Ok(q) => q
+		.Err(e) => panic e.ToString()
+	}
+	t.Assert(!IsMdnsUnicastQuestion(qm) && MdnsQuestionClass(qm) == DNS_CLASS_IN, "QM bit check failed")
+	let qmMsg = DnsMessage{
+		txid: 0x5555u16
+		qr: false
+		opcode: 0u8
+		aa: false
+		tc: false
+		rd: false
+		ra: false
+		z: 0u8
+		rcode: 0u8
+		questions: [qm]
+		answers: []
+		authorities: []
+		additionals: []
+	}
+	match mdns.HandleQuery(qmMsg) {
+		.Ok(optReply) => match optReply {
+			.Some(rep) => {
+				t.Assert(!rep.unicast, "QM query must yield multicast reply")
+				t.Assert(
+					rep.message.txid == 0u16 && rep.message.aa && rep.message.questions.Len() == 0,
+					"RFC 6762 QM header check",
+				)
+				t.Assert(
+					rep.message.answers.Len() == 1 && HasMdnsCacheFlush(rep.message.answers[0]),
+					"expected cache-flush bit",
+				)
+			}
+			.None => t.Fail("expected mDNS reply for printer.local")
+		}
+		.Err(e) => t.Fail("mDNS QM HandleQuery failed: " + e.ToString())
+	}
+
+	// QU (unicast) query matches shared PTR record with cache-flush bit clear and unicast=true.
+	let qu = match MakeMdnsQuestion("_ipp._tcp.local", .PTR, true) {
+		.Ok(q) => q
+		.Err(e) => panic e.ToString()
+	}
+	t.Assert(IsMdnsUnicastQuestion(qu), "QU bit should be set")
+	let quMsg = DnsMessage{
+		txid: 0x7777u16
+		qr: false
+		opcode: 0u8
+		aa: false
+		tc: false
+		rd: false
+		ra: false
+		z: 0u8
+		rcode: 0u8
+		questions: [qu]
+		answers: []
+		authorities: []
+		additionals: []
+	}
+	match mdns.HandleQuery(quMsg) {
+		.Ok(optReply) => match optReply {
+			.Some(rep) => {
+				t.Assert(rep.unicast && rep.message.txid == 0x7777u16, "QU reply mismatch")
+				t.Assert(
+					rep.message.answers.Len() == 1 && !HasMdnsCacheFlush(rep.message.answers[0]),
+					"shared RR must not set cache-flush",
+				)
+			}
+			.None => t.Fail("expected mDNS reply for _ipp._tcp.local")
+		}
+		.Err(e) => t.Fail("mDNS QU HandleQuery failed: " + e.ToString())
+	}
+
+	// Unknown .local name returns Ok(None).
+	let missQ = match MakeMdnsQuestion("unknown.local", .A, false) {
+		.Ok(q) => q
+		.Err(e) => panic e.ToString()
+	}
+	match mdns.HandleQuery(DnsMessage{
+		txid: 0u16
+		qr: false
+		opcode: 0u8
+		aa: false
+		tc: false
+		rd: false
+		ra: false
+		z: 0u8
+		rcode: 0u8
+		questions: [missQ]
+		answers: []
+		authorities: []
+		additionals: []
+	}) {
+		.Ok(optReply) => t.Assert(optReply.IsNone(), "unmatched .local should return None")
+		.Err(e) => t.Fail("unexpected error for unknown .local: " + e.ToString())
+	}
+
+	// Non-.local query must be rejected with InvalidPacket.
+	match mdns.HandleQuery(MakeTestQuery(0u16, "example.com", .A)) {
+		.Ok(_) => t.Fail("mDNS HandleQuery must reject non-.local")
+		.Err(e) => t.Assert(e.Kind() == .InvalidPacket, "expected InvalidPacket for non-.local query")
+	}
+}
+
+@When(BuildTarget.HAS_THREADS)
+@Test
+fun TestDnsCacheConcurrentRaceStress(t: ^testing.Test) {
+	let cache = match DnsCache.New(16) {
+		.Ok(c) => c
+		.Err(e) => panic e.ToString()
+	}
+	let workers = List[Task[I64]].WithCapacity(4)
+	var w: I64 = 0
+	for w < 4 {
+		let wid = w
+		let tk = spawn {
+			var ops: I64 = 0
+			var i: I64 = 0
+			for i < 150 {
+				let name = "h" + (wid * 5 + i % 10).ToString() + ".race.test"
+				let nowMs = 10000 + i * 20
+				cache.Put(name, .A, DNS_CLASS_IN, [MakeTestARecord(name, 30u32, (i & 255) as U8)], nowMs)
+				_ = cache.Get(name, .A, DNS_CLASS_IN, nowMs + 5)
+				if i % 7 == 0 {
+					cache.PutNegative(
+						"nx-" + (i % 4).ToString() + ".race.test",
+						.A,
+						DNS_CLASS_IN,
+						DNS_RCODE_NXDOMAIN,
+						.None,
+						10u32,
+						nowMs,
+					)
+				}
+				if i % 25 == 0 {
+					_ = cache.PurgeExpired(nowMs)
+				}
+				ops += 1
+				i += 1
+			}
+			ops
+		}
+		workers.Push(tk)
+		w += 1
+	}
+	for tk in workers {
+		t.Assert(tk.Join() == 150, "cache worker failed")
+	}
+	t.Assert(cache.Len() <= 16, "cache exceeded maxEntries under concurrent stress")
+}

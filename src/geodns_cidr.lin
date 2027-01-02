@@ -1,0 +1,200 @@
+//! IPv4/IPv6 CIDR prefix parsing and bitwise longest-prefix subnet matching for GeoDNS.
+
+/// Parsed IPv4 or IPv6 address for GeoDNS subnet matching.
+pub enum GeoIp {
+	V4(Array[U8, 4])
+	V6(Array[U8, 16])
+}
+
+def GeoIp {
+	/// Parses an IPv4 dotted-quad or IPv6 colon-hex address string.
+	pub fun Parse(s: String) -> GeoIp ! DnsError {
+		if s.Contains(":") {
+			let v6 = try ParseIpv6(s)
+			return .Ok(.V6(v6))
+		}
+		let v4 = try ParseIpv4(s)
+		.Ok(.V4(v4))
+	}
+
+	/// Returns `true` if this address is IPv4.
+	pub fun IsV4(self) -> Bool {
+		match self {
+			.V4(_) => true
+			.V6(_) => false
+		}
+	}
+
+	/// Returns `true` if this address is IPv6.
+	pub fun IsV6(self) -> Bool {
+		match self {
+			.V6(_) => true
+			.V4(_) => false
+		}
+	}
+}
+
+def GeoIp: ToString {
+	pub fun ToString(self) -> String {
+		match self {
+			.V4(v4) => FormatIpv4(v4)
+			.V6(v6) => FormatIpv6(v6)
+		}
+	}
+}
+
+@NoGC
+fun MaskBytes4(src: Array[U8, 4], prefixLen: I64) -> Array[U8, 4] {
+	var out = Array[U8, 4].Zero()
+	var rem = prefixLen
+	var i: I64 = 0
+	for i < 4 {
+		if rem >= 8 {
+			out[i] = src[i]
+			rem -= 8
+		} else if rem > 0 {
+			let mask = (0xFF << (8 - rem)) & 0xFF
+			out[i] = src[i] & (mask as U8)
+			rem = 0
+		}
+		i += 1
+	}
+	out
+}
+
+@NoGC
+fun MaskBytes16(src: Array[U8, 16], prefixLen: I64) -> Array[U8, 16] {
+	var out = Array[U8, 16].Zero()
+	var rem = prefixLen
+	var i: I64 = 0
+	for i < 16 {
+		if rem >= 8 {
+			out[i] = src[i]
+			rem -= 8
+		} else if rem > 0 {
+			let mask = (0xFF << (8 - rem)) & 0xFF
+			out[i] = src[i] & (mask as U8)
+			rem = 0
+		}
+		i += 1
+	}
+	out
+}
+
+@NoGC
+fun PrefixMatches4(net: Array[U8, 4], ip: Array[U8, 4], prefixLen: I64) -> Bool {
+	let full = prefixLen / 8
+	let rem = prefixLen % 8
+	var i: I64 = 0
+	for i < full {
+		if net[i] != ip[i] {
+			return false
+		}
+		i += 1
+	}
+	if rem > 0 {
+		let mask = ((0xFF << (8 - rem)) & 0xFF) as U8
+		if (net[full] & mask) != (ip[full] & mask) {
+			return false
+		}
+	}
+	true
+}
+
+@NoGC
+fun PrefixMatches16(net: Array[U8, 16], ip: Array[U8, 16], prefixLen: I64) -> Bool {
+	let full = prefixLen / 8
+	let rem = prefixLen % 8
+	var i: I64 = 0
+	for i < full {
+		if net[i] != ip[i] {
+			return false
+		}
+		i += 1
+	}
+	if rem > 0 {
+		let mask = ((0xFF << (8 - rem)) & 0xFF) as U8
+		if (net[full] & mask) != (ip[full] & mask) {
+			return false
+		}
+	}
+	true
+}
+
+/// Canonical IPv4 or IPv6 CIDR prefix for GeoDNS subnet matching.
+pub struct GeoCidr {
+	pub prefix: GeoIp
+	pub prefixLen: I64
+}
+
+def GeoCidr {
+	/// Parses a CIDR notation string such as `"192.0.2.0/24"` or `"2001:db8::/32"`.
+	pub fun Parse(cidr: String) -> GeoCidr ! DnsError {
+		let raw = cidr.Bytes()
+		var slash: I64 = -1
+		var i: I64 = 0
+		for i < raw.Len() {
+			if raw[i] == b'/' {
+				if slash >= 0 {
+					return .Err(ErrInvalidPacket("multiple '/' in CIDR: " + cidr))
+				}
+				slash = i
+			}
+			i += 1
+		}
+		if slash <= 0 || slash + 1 >= raw.Len() {
+			return .Err(ErrInvalidPacket("invalid CIDR syntax: " + cidr))
+		}
+		let ipStr = String.FromBytes(raw[0..slash])
+		let lenStr = String.FromBytes(raw[slash + 1..raw.Len()])
+		let plenU64 = try ParseUnsignedU64(lenStr, "CIDR prefix length")
+		let ip = try GeoIp.Parse(ipStr)
+		match ip {
+			.V4(v4) => {
+				if plenU64 > 32u64 {
+					return .Err(ErrInvalidPacket("IPv4 CIDR prefix length exceeds 32: " + cidr))
+				}
+				let plen = plenU64 as I64
+				.Ok(GeoCidr{ prefix: .V4(MaskBytes4(v4, plen)); prefixLen: plen })
+			}
+			.V6(v6) => {
+				if plenU64 > 128u64 {
+					return .Err(ErrInvalidPacket("IPv6 CIDR prefix length exceeds 128: " + cidr))
+				}
+				let plen = plenU64 as I64
+				.Ok(GeoCidr{ prefix: .V6(MaskBytes16(v6, plen)); prefixLen: plen })
+			}
+		}
+	}
+
+	/// Returns `true` if `ip` belongs to this CIDR subnet.
+	pub fun Matches(self, ip: GeoIp) -> Bool {
+		match self.prefix {
+			.V4(net4) => match ip {
+				.V4(addr4) => PrefixMatches4(net4, addr4, self.prefixLen)
+				.V6(_) => false
+			}
+			.V6(net6) => match ip {
+				.V6(addr6) => PrefixMatches16(net6, addr6, self.prefixLen)
+				.V4(_) => false
+			}
+		}
+	}
+}
+
+/// Mapping from a CIDR subnet to a logical region / pool name.
+pub struct GeoSubnetRule {
+	pub cidr: GeoCidr
+	pub region: String
+}
+
+def GeoSubnetRule {
+	/// Parses `cidr` and binds it to `region`.
+	pub fun FromCidr(cidr: String, region: String) -> GeoSubnetRule ! DnsError {
+		if region.Len() == 0 {
+			return .Err(ErrInvalidPacket("GeoSubnetRule region must not be empty"))
+		}
+		let parsed = try GeoCidr.Parse(cidr)
+		.Ok(GeoSubnetRule{ cidr: parsed; region: region })
+	}
+}

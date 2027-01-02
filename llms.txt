@@ -73,6 +73,88 @@ Target-gated (`BuildTarget.HAS_NET`) DNS client supporting UDP (EDNS0 + TC=1 TCP
 - `pub fun DnsError.Kind(self) -> DnsErrorKind` — Returns the error category.
 - `pub fun DnsError.Message(self) -> String` — Returns the human-readable error message.
 - `pub fun DnsError.ToString(self) -> String`
+- `pub struct GeoEndpoint { pub id: String pub target: String pub weight: I64 pub healthy: Bool pub ttl: U32 }` — Weighted, health-checked endpoint inside a `GeoPool`.
+- `pub struct GeoPool { pub name: String pub endpoints: List[GeoEndpoint] pub fallbackPool: Option[String] }` — Named pool of weighted endpoints with optional failover target pool.
+- `pub struct GeoPolicy { pub rules: List[GeoSubnetRule] pub pools: List[GeoPool] pub defaultPool: Option[String] }` — Immutable GeoDNS / GSLB routing policy snapshot.
+- `pub struct GeoDecision { pub matchedRegion: String pub matchedPrefixLen: I64 pub poolName: String pub usedFallback: Bool pub endpoint: GeoEndpoint }` — Result of a successful GeoDNS routing decision.
+- `pub struct GeoDnsRouter { /* private fields */ }` — Thread-safe GeoDNS / GSLB policy router with atomic health and policy updates (backed by `Mutex`).
+- `pub fun GeoDnsRouter.New(policy: GeoPolicy) -> Result[GeoDnsRouter,DnsError]` — Constructs a `GeoDnsRouter` after validating `policy`.
+- `pub fun GeoDnsRouter.Version(self) -> U64` — Returns the monotonically increasing policy/health revision number.
+- `pub fun GeoDnsRouter.RouteIp(self, ip: GeoIp) -> Result[GeoDecision,DnsError]` — Routes a parsed client `GeoIp` using longest-prefix CIDR match, deterministic weighted
+- `pub fun GeoDnsRouter.Route(self, clientIp: String) -> Result[GeoDecision,DnsError]` — Parses `clientIp` (IPv4 or IPv6) and routes it via `RouteIp`.
+- `pub fun GeoDnsRouter.SetEndpointHealth(self, poolName: String, endpointId: String, healthy: Bool) -> Bool` — Atomically updates the health status of `endpointId` in `poolName`; returns `true` if found.
+- `pub fun GeoDnsRouter.SetEndpointWeight(self, poolName: String, endpointId: String, weight: I64) -> Result[Bool,DnsError]` — Atomically updates the weight of `endpointId` in `poolName`; rejects negative weights.
+- `pub fun GeoDnsRouter.UpdatePolicy(self, next: GeoPolicy) -> Result[U64,DnsError]` — Validates `next` outside the lock and atomically swaps the routing policy (fail-closed on invalid policy).
+- `pub fun GeoDnsRouter.ResolveDns(self, query: DnsMessage, clientIp: String) -> Result[DnsMessage,DnsError]` — Resolves a DNS `A`, `AAAA`, or `CNAME` query using GeoDNS routing for `clientIp`.
+- `pub enum GeoIp { V4(Array[U8,4]) V6(Array[U8,16]) }` — Parsed IPv4 or IPv6 address for GeoDNS subnet matching.
+- `pub fun GeoIp.Parse(s: String) -> Result[GeoIp,DnsError]` — Parses an IPv4 dotted-quad or IPv6 colon-hex address string.
+- `pub fun GeoIp.IsV4(self) -> Bool` — Returns `true` if this address is IPv4.
+- `pub fun GeoIp.IsV6(self) -> Bool` — Returns `true` if this address is IPv6.
+- `pub fun GeoIp.ToString(self) -> String`
+- `pub struct GeoCidr { pub prefix: GeoIp pub prefixLen: I64 }` — Canonical IPv4 or IPv6 CIDR prefix for GeoDNS subnet matching.
+- `pub fun GeoCidr.Parse(cidr: String) -> Result[GeoCidr,DnsError]` — Parses a CIDR notation string such as `"192.0.2.0/24"` or `"2001:db8::/32"`.
+- `pub fun GeoCidr.Matches(self, ip: GeoIp) -> Bool` — Returns `true` if `ip` belongs to this CIDR subnet.
+- `pub struct GeoSubnetRule { pub cidr: GeoCidr pub region: String }` — Mapping from a CIDR subnet to a logical region / pool name.
+- `pub fun GeoSubnetRule.FromCidr(cidr: String, region: String) -> Result[GeoSubnetRule,DnsError]` — Parses `cidr` and binds it to `region`.
+- `pub trait DnsHandler { fun HandleDns(self, query: DnsMessage) -> Result[DnsMessage,DnsError] }` — Trait implemented by authoritative, caching, or policy DNS message handlers.
+- `pub struct AuthoritativeHandler { pub store: ZoneStore }` — Authoritative `DnsHandler` backed by a hot-reloadable `ZoneStore`.
+- `pub fun AuthoritativeHandler.New(store: ZoneStore) -> AuthoritativeHandler` — Creates an `AuthoritativeHandler` serving queries from `store`.
+- `pub fun AuthoritativeHandler.HandleDns(self, query: DnsMessage) -> Result[DnsMessage,DnsError]`
+- `pub struct CachingHandler[H] { pub cache: DnsCache pub upstream: H /* private fields */ }` — Recursive/authoritative caching `DnsHandler` layering a `DnsCache` in front of an upstream `DnsHandler`.
+- `pub fun CachingHandler.New(cache: DnsCache, upstream: H, clockMs: Func()->I64) -> CachingHandler[H]` — Creates a `CachingHandler` using `clockMs` to obtain current timestamps in milliseconds.
+- `pub fun CachingHandler.ResolveAt(self, query: DnsMessage, nowMs: I64) -> Result[DnsMessage,DnsError]` — Resolves `query` using explicit timestamp `nowMs` (milliseconds), reading and populating `self.cache`.
+- `pub fun CachingHandler.HandleDns(self, query: DnsMessage) -> Result[DnsMessage,DnsError]`
+- `pub fun DispatchDoh[H](handler: H, rawHttpReq: Slice[U8], limits: DnsLimits) -> Result[List[U8],DnsError]` — Dispatches an RFC 8484 DoH HTTP wire request through `handler` and returns the encoded HTTP response.
+- `pub fun FrameDotMessage(wireMsg: Slice[U8]) -> Result[List[U8],DnsError]` — Prepends the RFC 7858 / RFC 1035 §4.2.2 2-byte big-endian length prefix to a DNS wire message.
+- `pub fun DeframeDotMessage(framed: Slice[U8], limits: DnsLimits) -> Result[DnsMessage,DnsError]` — Deframes and decodes a single RFC 7858 2-byte length-prefixed DoT DNS message.
+- `pub fun DispatchDot[H](handler: H, framedReq: Slice[U8], limits: DnsLimits) -> Result[List[U8],DnsError]` — Dispatches a 2-byte length-prefixed RFC 7858 DoT request through `handler` and returns the framed reply.
+- `pub fun FrameDoqQuery(msg: DnsMessage, limits: DnsLimits) -> Result[List[U8],DnsError]` — Encodes and frames a DNS query for RFC 9250 DoQ transport, strictly enforcing `txid == 0` (§4.2.1).
+- `pub fun DeframeDoqQuery(framed: Slice[U8], limits: DnsLimits) -> Result[DnsMessage,DnsError]` — Deframes and decodes an RFC 9250 DoQ stream message, strictly enforcing `txid == 0` (§4.2.1).
+- `pub fun DispatchDoq[H](handler: H, framedReq: Slice[U8], limits: DnsLimits) -> Result[List[U8],DnsError]` — Dispatches an RFC 9250 DoQ stream request through `handler`, enforcing `txid == 0` on both query and reply.
+- `pub struct DnsCacheConfig { pub maxEntries: I64 pub minTtlSec: U32 pub maxTtlSec: U32 pub defaultNegativeTtlSec: U32 }` — Configuration parameters for `DnsCache`.
+- `pub fun DnsCacheConfig.Default() -> DnsCacheConfig` — Returns default cache bounds (`maxEntries=1024`, `maxTtlSec=86400`, `defaultNegativeTtlSec=300`).
+- `pub fun DnsCacheConfig.Validate(self) -> Result[Unit,DnsError]` — Validates cache configuration bounds.
+- `pub struct DnsCacheStats { pub hits: U64 pub misses: U64 pub negativeHits: U64 pub evictions: U64 pub expirations: U64 pub entries: I64 }` — Runtime observability counters for `DnsCache`.
+- `pub struct DnsCacheHit { pub negative: Bool pub rcode: U8 pub records: List[DnsRecord] pub authority: List[DnsRecord] pub remainingTtlSec: U32 }` — Cache lookup result returned by `DnsCache.Get`.
+- `pub struct DnsCache { /* private fields */ }` — Thread-safe TTL-bounded DNS cache supporting positive RRset caching, RFC 2308 negative
+- `pub fun DnsCache.New(maxEntries: I64) -> Result[DnsCache,DnsError]` — Creates a `DnsCache` with the specified `maxEntries` and default TTL bounds.
+- `pub fun DnsCache.NewWithConfig(cfg: DnsCacheConfig) -> Result[DnsCache,DnsError]` — Creates a `DnsCache` with full custom `DnsCacheConfig`.
+- `pub fun DnsCache.Get(self, name: String, qtype: RecordType, rclass: U16, nowMs: I64) -> Option[DnsCacheHit]` — Looks up a cached positive or negative response at timestamp `nowMs` (milliseconds).
+- `pub fun DnsCache.Put(self, name: String, qtype: RecordType, rclass: U16, records: List[DnsRecord], nowMs: I64)` — Inserts a positive RRset into the cache bounded by the minimum TTL across `records`.
+- `pub fun DnsCache.PutNegative(self, name: String, qtype: RecordType, rclass: U16, rcode: U8, soaRecord: Option[DnsRecord], ttlSec: U32, nowMs: I64)` — Inserts a negative (RFC 2308 NXDOMAIN / NODATA) cache entry bounded by `ttlSec` and SOA minimum.
+- `pub fun DnsCache.PutMessage(self, query: DnsQuestion, resp: DnsMessage, nowMs: I64)` — Inspects a DNS response message and caches positive answers or negative NXDOMAIN/NODATA responses.
+- `pub fun DnsCache.Invalidate(self, name: String, qtype: RecordType, rclass: U16) -> Bool` — Removes a specific cached entry; returns `true` if an entry was removed.
+- `pub fun DnsCache.PurgeExpired(self, nowMs: I64) -> I64` — Sweeps and removes all expired entries at `nowMs`; returns number of entries purged.
+- `pub fun DnsCache.Clear(self)` — Clears all cached entries.
+- `pub fun DnsCache.Len(self) -> I64` — Returns the current number of stored cache entries.
+- `pub fun DnsCache.Stats(self) -> DnsCacheStats` — Returns a consistent snapshot of cache statistics.
+- `pub const DOH_CONTENT_TYPE: String` — Media type for RFC 8484 DNS-over-HTTPS messages.
+- `pub fun EncodeBase64UrlNoPad(data: Slice[U8]) -> String` — Encodes `data` as unpadded RFC 4648 §5 base64url (used by RFC 8484 DoH GET `?dns=`).
+- `pub fun DecodeBase64UrlNoPad(s: String) -> Result[List[U8],DnsError]` — Decodes unpadded RFC 4648 §5 base64url bytes (strictly rejecting `=` padding and non-zero trailing bits).
+- `pub struct DohRequest { pub method: String pub path: String pub contentType: String pub accept: String pub wireMessage: List[U8] }` — Decoded RFC 8484 DNS-over-HTTPS HTTP wire request.
+- `pub struct DohResponse { pub statusCode: I64 pub contentType: String pub cacheControlMaxAge: Option[U32] pub wireMessage: List[U8] }` — RFC 8484 DNS-over-HTTPS HTTP wire response.
+- `pub fun EncodeDohHttpRequest(host: String, path: String, wireQuery: Slice[U8]) -> Result[List[U8],DnsError]` — Encodes an RFC 8484 HTTP/1.1 `POST` DoH request carrying `wireQuery`.
+- `pub fun EncodeDohGetHttpRequest(host: String, path: String, wireQuery: Slice[U8]) -> Result[List[U8],DnsError]` — Encodes an RFC 8484 HTTP/1.1 `GET /path?dns=<base64url>` DoH request carrying `wireQuery`.
+- `pub fun DecodeDohHttpRequest(rawHttp: Slice[U8], limits: DnsLimits) -> Result[DohRequest,DnsError]` — Decodes and validates an RFC 8484 HTTP/1.1 `POST` or `GET` DoH request frame.
+- `pub fun EncodeDohHttpResponse(resp: DohResponse) -> Result[List[U8],DnsError]` — Encodes an RFC 8484 HTTP/1.1 DoH response frame.
+- `pub fun DecodeDohHttpResponse(rawHttp: Slice[U8], limits: DnsLimits) -> Result[DohResponse,DnsError]` — Decodes an RFC 8484 HTTP/1.1 DoH response frame.
+- `pub const MDNS_PORT: U16` — Standard RFC 6762 mDNS UDP port (`5353`).
+- `pub const MDNS_IPV4_GROUP: String` — Standard RFC 6762 mDNS IPv4 link-local multicast group.
+- `pub const MDNS_IPV6_GROUP: String` — Standard RFC 6762 mDNS IPv6 link-local multicast group.
+- `pub const MDNS_QU_BIT: U16` — Top bit of QCLASS in mDNS questions requesting a unicast response (`QU = 1`, `QM = 0`, RFC 6762 §5.4).
+- `pub const MDNS_CACHE_FLUSH_BIT: U16` — Top bit of RCLASS in mDNS answer records indicating a unique record cache-flush (RFC 6762 §10.2).
+- `pub fun IsMdnsLocalName(name: String) -> Bool` — Returns `true` iff `name` is `"local"` or a subdomain of `.local` (case-insensitive, trailing-dot ignored).
+- `pub fun IsMdnsUnicastQuestion(q: DnsQuestion) -> Bool` — Returns `true` if `q` sets the RFC 6762 §5.4 unicast-response (`QU`) bit.
+- `pub fun MdnsQuestionClass(q: DnsQuestion) -> U16` — Returns the 15-bit DNS class of an mDNS question with the `QU` bit masked off.
+- `pub fun HasMdnsCacheFlush(rr: DnsRecord) -> Bool` — Returns `true` if `rr` sets the RFC 6762 §10.2 cache-flush bit in `rclass`.
+- `pub fun MdnsRecordClass(rr: DnsRecord) -> U16` — Returns the 15-bit DNS class of an mDNS resource record with the cache-flush bit masked off.
+- `pub fun MakeMdnsQuestion(name: String, qtype: RecordType, unicastResponse: Bool) -> Result[DnsQuestion,DnsError]` — Constructs an RFC 6762 `.local` mDNS question with `QU` (unicast) or `QM` (multicast) bit set.
+- `pub struct MdnsReply { pub message: DnsMessage pub unicast: Bool }` — Output of `MdnsResponder.HandleQuery`, indicating whether to send via unicast (`QU`) or multicast (`QM`).
+- `pub struct MdnsResponder { /* private fields */ }` — Thread-safe Sans-IO RFC 6762 mDNS `.local` responder supporting QM/QU routing and cache-flush records.
+- `pub fun MdnsResponder.New() -> MdnsResponder` — Creates an empty `MdnsResponder`.
+- `pub fun MdnsResponder.Register(self, record: DnsRecord, unique: Bool) -> Result[Unit,DnsError]` — Registers a `.local` resource record, optionally setting the RFC 6762 §10.2 cache-flush bit for unique records.
+- `pub fun MdnsResponder.RecordCount(self) -> I64` — Returns the number of registered `.local` records.
+- `pub fun MdnsResponder.HandleQuery(self, query: DnsMessage) -> Result[Option[MdnsReply],DnsError]` — Handles an incoming mDNS query message per RFC 6762.
 - `pub const DNS_CLASS_IN: U16` — Internet DNS class (`IN`, RFC 1035 §3.2.4).
 - `pub struct DnsLimits { pub maxPacketBytes: I64 pub maxPointerJumps: I64 pub maxRecords: I64 }` — Hard resource budgets enforced before allocating during DNS packet decoding.
 - `pub fun DnsLimits.Default() -> DnsLimits` — Returns default RFC 1035 / EDNS0 safety limits.
@@ -98,4 +180,55 @@ Target-gated (`BuildTarget.HAS_NET`) DNS client supporting UDP (EDNS0 + TC=1 TCP
 - `pub fun NormalizeDnsName(name: String) -> String` — Normalizes a DNS domain name to ASCII lowercase with any single trailing dot removed.
 - `pub fun FormatIpv4(octets: Array[U8,4]) -> String` — Formats an IPv4 address in dotted-quad form.
 - `pub fun FormatIpv6(bytes: Array[U8,16]) -> String` — Formats an IPv6 address per RFC 5952 (lowercase hex, longest `>=2` zero run compressed to `::`).
+- `pub struct Zone { /* private fields */ }` — Immutable authoritative DNS zone snapshot indexed by normalized owner name.
+- `pub fun Zone.Parse(text: String, defaultOrigin: String) -> Result[Zone,DnsError]` — Parses an RFC 1035 master zone file into an immutable `Zone`.
+- `pub fun Zone.New(origin: String, defaultTtl: U32, records: List[DnsRecord]) -> Result[Zone,DnsError]` — Constructs a `Zone` from an explicit origin, default TTL, and record list.
+- `pub fun Zone.Origin(self) -> String` — Returns the normalized zone origin (without trailing dot).
+- `pub fun Zone.DefaultTtl(self) -> U32` — Returns the zone default TTL in seconds.
+- `pub fun Zone.Soa(self) -> Option[SoaData]` — Returns the parsed `SOA` record payload if present.
+- `pub fun Zone.Serial(self) -> Option[U32]` — Returns the SOA serial number if an `SOA` record is present.
+- `pub fun Zone.SoaRecord(self) -> Option[DnsRecord]` — Returns the SOA resource record if present.
+- `pub fun Zone.Records(self) -> List[DnsRecord]` — Returns a shallow copy of all resource records in zone order.
+- `pub fun Zone.RecordCount(self) -> I64` — Returns the total number of resource records in the zone.
+- `pub fun Zone.Lookup(self, name: String, qtype: RecordType) -> List[DnsRecord]` — Looks up records matching `(name, qtype)` (case-insensitive, trailing-dot normalized).
+- `pub fun Zone.Resolve(self, query: DnsMessage) -> DnsMessage` — Resolves a DNS query message authoritatively against this zone (NOERROR, CNAME chase, NXDOMAIN, or REFUSED).
+- `pub struct ZoneStore { /* private fields */ }` — Thread-safe atomic hot-reload container for authoritative `Zone` snapshots (backed by `Mutex`).
+- `pub fun ZoneStore.Empty() -> ZoneStore` — Creates an empty `ZoneStore` at version `0`.
+- `pub fun ZoneStore.New(initial: Zone) -> ZoneStore` — Creates a `ZoneStore` initialized with `initial` as the active zone at version `1`.
+- `pub fun ZoneStore.Snapshot(self) -> Option[Zone]` — Returns the current active primary `Zone` snapshot atomically.
+- `pub fun ZoneStore.Version(self) -> U64` — Returns the monotonically increasing snapshot reload version.
+- `pub fun ZoneStore.Reload(self, next: Zone) -> U64` — Atomically swaps the active primary zone snapshot and updates its origin mapping.
+- `pub fun ZoneStore.ReloadFromText(self, text: String, defaultOrigin: String) -> Result[U64,DnsError]` — Parses `text` outside the lock and atomically swaps the active zone on success (fail-closed on parse error).
+- `pub fun ZoneStore.PutZone(self, z: Zone) -> U64` — Registers or replaces a zone under its normalized origin without displacing other origins.
+- `pub fun ZoneStore.GetZone(self, origin: String) -> Option[Zone]` — Looks up a loaded zone by exact normalized origin.
+- `pub fun ZoneStore.FindZoneForName(self, qname: String) -> Option[Zone]` — Finds the most specific loaded zone matching `qname` (longest zone-origin suffix match).
+- `pub fun ZoneStore.Lookup(self, name: String, qtype: RecordType) -> List[DnsRecord]` — Looks up records for `(name, qtype)` in the best-matching loaded zone.
+- `pub fun ZoneStore.Resolve(self, query: DnsMessage) -> DnsMessage` — Resolves a DNS query against the best-matching loaded zone (returns `REFUSED` if no zone matches).
+- `pub fun EncodeAxfrMessages(zone: Zone, txid: U16, maxMessageBytes: I64) -> Result[List[List[U8]],DnsError]` — Encodes an authoritative `Zone` as an RFC 1035 / RFC 5936 SOA-bounded AXFR message sequence.
+- `pub fun EncodeAxfrTcpStream(zone: Zone, txid: U16, maxMessageBytes: I64) -> Result[List[U8],DnsError]` — Encodes an AXFR message sequence as a contiguous RFC 1035 §4.2.2 2-byte length-prefixed TCP stream.
+- `pub fun DecodeAxfrMessages(messages: Slice[DnsMessage]) -> Result[Zone,DnsError]` — Validates and reconstructs a `Zone` from a decoded RFC 1035 / RFC 5936 AXFR message sequence.
+- `pub fun DecodeAxfrTcpStream(stream: Slice[U8], limits: DnsLimits) -> Result[Zone,DnsError]` — Decodes a 2-byte length-prefixed AXFR TCP stream into a validated `Zone`.
+- `pub const DNS_TYPE_SOA: U16` — DNS record type code for `SOA` (RFC 1035 §3.3.13).
+- `pub const DNS_TYPE_AXFR: U16` — DNS record type code for `AXFR` zone transfer query (RFC 1035 §3.2.3 / RFC 5936).
+- `pub const DNS_TYPE_ANY: U16` — DNS record type code for `ANY` wildcard query (RFC 1035 §3.2.3).
+- `pub const DNS_TYPE_CAA: U16` — DNS record type code for `CAA` Certification Authority Authorization (RFC 8659).
+- `pub const DNS_RCODE_NOERROR: U8` — Standard DNS response codes (RFC 1035 §4.1.1).
+- `pub const DNS_RCODE_FORMERR: U8` — Standard DNS response codes (RFC 1035 §4.1.1).
+- `pub const DNS_RCODE_SERVFAIL: U8` — Standard DNS response codes (RFC 1035 §4.1.1).
+- `pub const DNS_RCODE_NXDOMAIN: U8` — Standard DNS response codes (RFC 1035 §4.1.1).
+- `pub const DNS_RCODE_NOTIMP: U8`
+- `pub const DNS_RCODE_REFUSED: U8`
+- `pub struct SoaData { pub mname: String pub rname: String pub serial: U32 pub refresh: U32 pub retry: U32 pub expire: U32 pub minimum: U32 }` — Payload for an `SOA` (Start of Authority) resource record (RFC 1035 §3.3.13).
+- `pub fun SoaData.EncodeRdata(self) -> Result[List[U8],DnsError]` — Encodes this `SOA` payload into uncompressed RFC 1035 wire RDATA bytes.
+- `pub fun SoaData.DecodeRdata(rdata: Slice[U8]) -> Result[SoaData,DnsError]` — Decodes uncompressed `SOA` wire RDATA bytes into `SoaData`.
+- `pub fun SoaData.ToRecord(self, owner: String, ttl: U32) -> Result[DnsRecord,DnsError]` — Wraps this `SOA` payload into a wire-compatible `DnsRecord`.
+- `pub fun SoaData.FromRecord(rr: DnsRecord) -> Result[SoaData,DnsError]` — Extracts `SoaData` from a `DnsRecord` with type `DNS_TYPE_SOA`.
+- `pub struct CaaData { pub flags: U8 pub tag: String pub value: String }` — Payload for a `CAA` (Certification Authority Authorization) record (RFC 8659).
+- `pub fun CaaData.EncodeRdata(self) -> Result[List[U8],DnsError]` — Encodes this `CAA` payload into RFC 8659 wire RDATA bytes.
+- `pub fun CaaData.DecodeRdata(rdata: Slice[U8]) -> Result[CaaData,DnsError]` — Decodes RFC 8659 `CAA` wire RDATA bytes into `CaaData`.
+- `pub fun CaaData.ToRecord(self, owner: String, ttl: U32) -> Result[DnsRecord,DnsError]` — Wraps this `CAA` payload into a wire-compatible `DnsRecord`.
+- `pub fun CaaData.FromRecord(rr: DnsRecord) -> Result[CaaData,DnsError]` — Extracts `CaaData` from a `DnsRecord` with type `DNS_TYPE_CAA`.
+- `pub fun ParseIpv4(s: String) -> Result[Array[U8,4],DnsError]` — Parses a strict dotted-quad IPv4 literal (e.g. `"192.0.2.1"`).
+- `pub fun ParseIpv6(s: String) -> Result[Array[U8,16],DnsError]` — Parses an RFC 4291 / RFC 5952 IPv6 address literal (supports `::` zero compression).
+- `pub fun ParseZoneTtl(s: String) -> Result[U32,DnsError]` — Parses a DNS TTL value in plain seconds or BIND unit suffixes (`s`, `m`, `h`, `d`, `w`).
 

@@ -1,0 +1,369 @@
+//! Thread-safe TTL-bounded authoritative/recursive DNS cache with expiry, LRU eviction, and negative NXDOMAIN caching.
+
+/// Configuration parameters for `DnsCache`.
+pub struct DnsCacheConfig {
+	pub maxEntries: I64 = 1024
+	pub minTtlSec: U32 = 0u32
+	pub maxTtlSec: U32 = 86400u32
+	pub defaultNegativeTtlSec: U32 = 300u32
+}
+
+def DnsCacheConfig {
+	/// Returns default cache bounds (`maxEntries=1024`, `maxTtlSec=86400`, `defaultNegativeTtlSec=300`).
+	pub fun Default() -> DnsCacheConfig {
+		DnsCacheConfig{}
+	}
+
+	/// Validates cache configuration bounds.
+	pub fun Validate(self) -> Unit ! DnsError {
+		if self.maxEntries < 1 || self.maxEntries > 1000000 {
+			return .Err(ErrLimitExceeded("DnsCache maxEntries must be in 1..=1000000"))
+		}
+		if self.minTtlSec > self.maxTtlSec {
+			return .Err(ErrInvalidPacket("DnsCache minTtlSec must not exceed maxTtlSec"))
+		}
+		.Ok(.())
+	}
+}
+
+/// Runtime observability counters for `DnsCache`.
+pub struct DnsCacheStats {
+	pub hits: U64
+	pub misses: U64
+	pub negativeHits: U64
+	pub evictions: U64
+	pub expirations: U64
+	pub entries: I64
+}
+
+/// Cache lookup result returned by `DnsCache.Get`.
+pub struct DnsCacheHit {
+	pub negative: Bool
+	pub rcode: U8
+	pub records: List[DnsRecord]
+	pub authority: List[DnsRecord]
+	pub remainingTtlSec: U32
+}
+
+struct CacheEntry {
+	negative: Bool
+	rcode: U8
+	records: List[DnsRecord]
+	authority: List[DnsRecord]
+	expiresAtMs: I64
+	lastUsedSeq: U64
+}
+
+struct DnsCacheState {
+	cfg: DnsCacheConfig
+	entries: Map[String, CacheEntry]
+	// Counters packed in a fixed-length List[U64]: [seq, hits, misses, negHits, evictions, expirations]
+	counters: List[U64]
+}
+
+const STAT_SEQ: I64 = 0
+const STAT_HITS: I64 = 1
+const STAT_MISSES: I64 = 2
+const STAT_NEG_HITS: I64 = 3
+const STAT_EVICTIONS: I64 = 4
+const STAT_EXPIRATIONS: I64 = 5
+
+fun MakeCacheKey(name: String, qtype: RecordType, rclass: U16) -> String {
+	NormalizeDnsName(name) + "|" + (qtype.Code() as I64).ToString() + "|" + (rclass as I64).ToString()
+}
+
+fun ClampCacheTtl(ttl: U32, cfg: DnsCacheConfig) -> U32 {
+	if ttl == 0u32 && cfg.minTtlSec == 0u32 {
+		return 0u32
+	}
+	var eff = ttl
+	if eff < cfg.minTtlSec {
+		eff = cfg.minTtlSec
+	}
+	if eff > cfg.maxTtlSec {
+		eff = cfg.maxTtlSec
+	}
+	eff
+}
+
+fun PurgeExpiredLocked(st: ^DnsCacheState, nowMs: I64) -> I64 {
+	let expiredKeys: List[String] = []
+	for k, e in st.entries {
+		if nowMs >= e.expiresAtMs {
+			expiredKeys.Push(k)
+		}
+	}
+	for k in expiredKeys {
+		_ = st.entries.Delete(k)
+	}
+	let removed = expiredKeys.Len()
+	if removed > 0 {
+		st.counters.Set(STAT_EXPIRATIONS, st.counters[STAT_EXPIRATIONS] + removed as U64)
+	}
+	removed
+}
+
+fun EvictIfFullLocked(st: ^DnsCacheState, incomingKey: String, nowMs: I64) {
+	if st.entries.Get(incomingKey).IsSome() {
+		return
+	}
+	if st.entries.Len() < st.cfg.maxEntries {
+		return
+	}
+	_ = PurgeExpiredLocked(st, nowMs)
+	for st.entries.Len() >= st.cfg.maxEntries {
+		var victimKey = ""
+		var minSeq: U64 = 18446744073709551615u64
+		var found = false
+		for k, e in st.entries {
+			if !found || e.lastUsedSeq < minSeq {
+				minSeq = e.lastUsedSeq
+				victimKey = k
+				found = true
+			}
+		}
+		if !found {
+			break
+		}
+		_ = st.entries.Delete(victimKey)
+		st.counters.Set(STAT_EVICTIONS, st.counters[STAT_EVICTIONS] + 1u64)
+	}
+}
+
+fun CopyRecordsWithRemainingTtl(records: List[DnsRecord], remSec: U32) -> List[DnsRecord] {
+	let out = List[DnsRecord].WithCapacity(records.Len())
+	for rr in records {
+		let effTtl = if rr.ttl < remSec { rr.ttl } else { remSec }
+		out.Push(DnsRecord{
+			name: rr.name
+			rtype: rr.rtype
+			rclass: rr.rclass
+			ttl: effTtl
+			data: rr.data
+		})
+	}
+	out
+}
+
+/// Thread-safe TTL-bounded DNS cache supporting positive RRset caching, RFC 2308 negative
+/// NXDOMAIN/NODATA caching, deterministic expiration, and LRU max-entries eviction.
+pub struct DnsCache {
+	mu: Mutex[DnsCacheState]
+}
+
+def DnsCache {
+	/// Creates a `DnsCache` with the specified `maxEntries` and default TTL bounds.
+	pub fun New(maxEntries: I64) -> DnsCache ! DnsError {
+		let cfg = DnsCacheConfig{ maxEntries: maxEntries }
+		DnsCache.NewWithConfig(cfg)
+	}
+
+	/// Creates a `DnsCache` with full custom `DnsCacheConfig`.
+	pub fun NewWithConfig(cfg: DnsCacheConfig) -> DnsCache ! DnsError {
+		try cfg.Validate()
+		.Ok(DnsCache{
+			mu: Mutex[DnsCacheState].New(DnsCacheState{
+				cfg: cfg
+				entries: [:]
+				counters: [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+			})
+		})
+	}
+
+	/// Looks up a cached positive or negative response at timestamp `nowMs` (milliseconds).
+	/// Returns `.None` on cache miss or expiration; updates remaining TTL and LRU recency on hit.
+	pub fun Get(self, name: String, qtype: RecordType, rclass: U16, nowMs: I64) -> ?DnsCacheHit {
+		let key = MakeCacheKey(name, qtype, rclass)
+		self.mu.With { st =>
+			match st.entries.Get(key) {
+				.Some(entry) => {
+					if nowMs >= entry.expiresAtMs {
+						_ = st.entries.Delete(key)
+						st.counters.Set(STAT_EXPIRATIONS, st.counters[STAT_EXPIRATIONS] + 1u64)
+						st.counters.Set(STAT_MISSES, st.counters[STAT_MISSES] + 1u64)
+						return Option[DnsCacheHit].None
+					}
+					let seq = st.counters[STAT_SEQ] + 1u64
+					st.counters.Set(STAT_SEQ, seq)
+					st.entries.Set(key, CacheEntry{
+						negative: entry.negative
+						rcode: entry.rcode
+						records: entry.records
+						authority: entry.authority
+						expiresAtMs: entry.expiresAtMs
+						lastUsedSeq: seq
+					})
+					st.counters.Set(STAT_HITS, st.counters[STAT_HITS] + 1u64)
+					if entry.negative {
+						st.counters.Set(STAT_NEG_HITS, st.counters[STAT_NEG_HITS] + 1u64)
+					}
+					let remMs = entry.expiresAtMs - nowMs
+					let remSecI64 = (remMs + 999) / 1000
+					let remSec = if remSecI64 < 1 {
+						1u32
+					} else {
+						remSecI64 as U32
+					}
+					Option[DnsCacheHit].Some(DnsCacheHit{
+						negative: entry.negative
+						rcode: entry.rcode
+						records: CopyRecordsWithRemainingTtl(entry.records, remSec)
+						authority: CopyRecordsWithRemainingTtl(entry.authority, remSec)
+						remainingTtlSec: remSec
+					})
+				}
+				.None => {
+					st.counters.Set(STAT_MISSES, st.counters[STAT_MISSES] + 1u64)
+					Option[DnsCacheHit].None
+				}
+			}
+		}
+	}
+
+	/// Inserts a positive RRset into the cache bounded by the minimum TTL across `records`.
+	pub fun Put(self, name: String, qtype: RecordType, rclass: U16, records: List[DnsRecord], nowMs: I64) {
+		if records.Len() == 0 {
+			return
+		}
+		var minTtl = records[0].ttl
+		let copy = List[DnsRecord].WithCapacity(records.Len())
+		for rr in records {
+			if rr.ttl < minTtl {
+				minTtl = rr.ttl
+			}
+			copy.Push(rr)
+		}
+		let key = MakeCacheKey(name, qtype, rclass)
+		self.mu.With { st =>
+			let effTtl = ClampCacheTtl(minTtl, st.cfg)
+			if effTtl == 0u32 {
+				_ = st.entries.Delete(key)
+				return .()
+			}
+			EvictIfFullLocked(st, key, nowMs)
+			let seq = st.counters[STAT_SEQ] + 1u64
+			st.counters.Set(STAT_SEQ, seq)
+			st.entries.Set(key, CacheEntry{
+				negative: false
+				rcode: DNS_RCODE_NOERROR
+				records: copy
+				authority: []
+				expiresAtMs: nowMs + effTtl as I64 * 1000
+				lastUsedSeq: seq
+			})
+			.()
+		}
+	}
+
+	/// Inserts a negative (RFC 2308 NXDOMAIN / NODATA) cache entry bounded by `ttlSec` and SOA minimum.
+	pub fun PutNegative(
+		self,
+		name: String,
+		qtype: RecordType,
+		rclass: U16,
+		rcode: U8,
+		soaRecord: ?DnsRecord,
+		ttlSec: U32,
+		nowMs: I64,
+	) {
+		let key = MakeCacheKey(name, qtype, rclass)
+		let authList: List[DnsRecord] = []
+		var rawTtl = ttlSec
+		if let .Some(soaRr) = soaRecord {
+			authList.Push(soaRr)
+			if let .Ok(soa) = SoaData.FromRecord(soaRr) {
+				let bound = if soa.minimum < soaRr.ttl {
+					soa.minimum
+				} else {
+					soaRr.ttl
+				}
+				if rawTtl == 0u32 || bound < rawTtl {
+					rawTtl = bound
+				}
+			} else if rawTtl == 0u32 || soaRr.ttl < rawTtl {
+				rawTtl = soaRr.ttl
+			}
+		}
+		self.mu.With { st =>
+			let baseTtl = if rawTtl == 0u32 {
+				st.cfg.defaultNegativeTtlSec
+			} else {
+				rawTtl
+			}
+			let effTtl = ClampCacheTtl(baseTtl, st.cfg)
+			if effTtl == 0u32 {
+				_ = st.entries.Delete(key)
+				return .()
+			}
+			EvictIfFullLocked(st, key, nowMs)
+			let seq = st.counters[STAT_SEQ] + 1u64
+			st.counters.Set(STAT_SEQ, seq)
+			st.entries.Set(key, CacheEntry{
+				negative: true
+				rcode: rcode
+				records: []
+				authority: authList
+				expiresAtMs: nowMs + effTtl as I64 * 1000
+				lastUsedSeq: seq
+			})
+			.()
+		}
+	}
+
+	/// Inspects a DNS response message and caches positive answers or negative NXDOMAIN/NODATA responses.
+	pub fun PutMessage(self, query: DnsQuestion, resp: DnsMessage, nowMs: I64) {
+		if resp.tc {
+			return
+		}
+		if resp.rcode == DNS_RCODE_NOERROR && resp.answers.Len() > 0 {
+			self.Put(query.name, query.qtype, query.qclass, resp.answers, nowMs)
+			return
+		}
+		if resp.rcode == DNS_RCODE_NXDOMAIN || (resp.rcode == DNS_RCODE_NOERROR && resp.answers.Len() == 0) {
+			var soaOpt: ?DnsRecord = .None
+			for rr in resp.authorities {
+				if rr.rtype.Code() == DNS_TYPE_SOA {
+					soaOpt = .Some(rr)
+					break
+				}
+			}
+			self.PutNegative(query.name, query.qtype, query.qclass, resp.rcode, soaOpt, 0u32, nowMs)
+		}
+	}
+
+	/// Removes a specific cached entry; returns `true` if an entry was removed.
+	pub fun Invalidate(self, name: String, qtype: RecordType, rclass: U16) -> Bool {
+		let key = MakeCacheKey(name, qtype, rclass)
+		self.mu.With(st => st.entries.Delete(key))
+	}
+
+	/// Sweeps and removes all expired entries at `nowMs`; returns number of entries purged.
+	pub fun PurgeExpired(self, nowMs: I64) -> I64 {
+		self.mu.With(st => PurgeExpiredLocked(st, nowMs))
+	}
+
+	/// Clears all cached entries.
+	pub fun Clear(self) {
+		self.mu.With { st =>
+			st.entries.Clear()
+			.()
+		}
+	}
+
+	/// Returns the current number of stored cache entries.
+	pub fun Len(self) -> I64 {
+		self.mu.With(st => st.entries.Len())
+	}
+
+	/// Returns a consistent snapshot of cache statistics.
+	pub fun Stats(self) -> DnsCacheStats {
+		self.mu.With(st => DnsCacheStats{
+			hits: st.counters[STAT_HITS]
+			misses: st.counters[STAT_MISSES]
+			negativeHits: st.counters[STAT_NEG_HITS]
+			evictions: st.counters[STAT_EVICTIONS]
+			expirations: st.counters[STAT_EXPIRATIONS]
+			entries: st.entries.Len()
+		})
+	}
+}

@@ -1,0 +1,198 @@
+//! RFC 1035 / RFC 5936 SOA-bounded AXFR zone transfer message and TCP stream framing.
+
+/// Encodes an authoritative `Zone` as an RFC 1035 / RFC 5936 SOA-bounded AXFR message sequence.
+pub fun EncodeAxfrMessages(zone: Zone, txid: U16, maxMessageBytes: I64) -> List[List[U8]] ! DnsError {
+	if maxMessageBytes < 512 || maxMessageBytes > 65535 {
+		return .Err(ErrLimitExceeded("AXFR maxMessageBytes must be in 512..=65535"))
+	}
+	let soaRr = match zone.SoaRecord() {
+		.Some(r) => r
+		.None => return .Err(ErrInvalidPacket("AXFR requires a zone SOA record"))
+	}
+	// Collect ordered transfer records: [opening SOA, non-SOA records..., closing SOA].
+	let ordered = List[DnsRecord].WithCapacity(zone.records.Len() + 1)
+	ordered.Push(soaRr)
+	for rr in zone.records {
+		if rr.rtype.Code() != DNS_TYPE_SOA {
+			ordered.Push(rr)
+		}
+	}
+	ordered.Push(soaRr)
+
+	let limits = DnsLimits{
+		maxPacketBytes: maxMessageBytes
+		maxPointerJumps: 16
+		maxRecords: 65535
+	}
+	let axfrQ = DnsQuestion.New(zone.origin, RecordType.Unknown(DNS_TYPE_AXFR))
+	let encodedMsgs: List[List[U8]] = []
+	var curAnswers: List[DnsRecord] = []
+	var isFirst = true
+
+	var i: I64 = 0
+	for i < ordered.Len() {
+		curAnswers.Push(ordered[i])
+		let candidate = DnsMessage{
+			txid: txid
+			qr: true
+			opcode: 0u8
+			aa: true
+			tc: false
+			rd: false
+			ra: false
+			z: 0u8
+			rcode: DNS_RCODE_NOERROR
+			questions: if isFirst { [axfrQ] } else { [] }
+			answers: curAnswers
+			authorities: []
+			additionals: []
+		}
+		match EncodeMessageWithLimits(candidate, limits) {
+			.Ok(_) => {
+				i += 1
+			}
+			.Err(_) => {
+				if curAnswers.Len() <= 1 {
+					return .Err(ErrLimitExceeded("single AXFR record exceeds maxMessageBytes"))
+				}
+				let popped = curAnswers[curAnswers.Len() - 1]
+				let prevList = List[DnsRecord].WithCapacity(curAnswers.Len() - 1)
+				var j: I64 = 0
+				for j < curAnswers.Len() - 1 {
+					prevList.Push(curAnswers[j])
+					j += 1
+				}
+				let flushed = DnsMessage{
+					txid: txid
+					qr: true
+					opcode: 0u8
+					aa: true
+					tc: false
+					rd: false
+					ra: false
+					z: 0u8
+					rcode: DNS_RCODE_NOERROR
+					questions: if isFirst { [axfrQ] } else { [] }
+					answers: prevList
+					authorities: []
+					additionals: []
+				}
+				encodedMsgs.Push(try EncodeMessageWithLimits(flushed, limits))
+				isFirst = false
+				curAnswers = [popped]
+				i += 1
+			}
+		}
+	}
+	if curAnswers.Len() > 0 {
+		let finalMsg = DnsMessage{
+			txid: txid
+			qr: true
+			opcode: 0u8
+			aa: true
+			tc: false
+			rd: false
+			ra: false
+			z: 0u8
+			rcode: DNS_RCODE_NOERROR
+			questions: if isFirst { [axfrQ] } else { [] }
+			answers: curAnswers
+			authorities: []
+			additionals: []
+		}
+		encodedMsgs.Push(try EncodeMessageWithLimits(finalMsg, limits))
+	}
+	.Ok(encodedMsgs)
+}
+
+/// Encodes an AXFR message sequence as a contiguous RFC 1035 §4.2.2 2-byte length-prefixed TCP stream.
+pub fun EncodeAxfrTcpStream(zone: Zone, txid: U16, maxMessageBytes: I64) -> List[U8] ! DnsError {
+	let msgs = try EncodeAxfrMessages(zone, txid, maxMessageBytes)
+	let stream = List[U8].WithCapacity(msgs.Len() * 256)
+	for m in msgs {
+		let framed = try FrameTcpMessage(m.AsSlice())
+		stream.AppendSlice(framed.AsSlice())
+	}
+	.Ok(stream)
+}
+
+/// Validates and reconstructs a `Zone` from a decoded RFC 1035 / RFC 5936 AXFR message sequence.
+/// Rejects empty sequences, error RCODEs, missing opening/closing SOA, serial mismatch, or trailing records.
+pub fun DecodeAxfrMessages(messages: Slice[DnsMessage]) -> Zone ! DnsError {
+	if messages.Len() == 0 {
+		return .Err(ErrInvalidPacket("empty AXFR message sequence"))
+	}
+	let allAnswers: List[DnsRecord] = []
+	var i: I64 = 0
+	for i < messages.Len() {
+		let m = messages[i]
+		if !m.qr {
+			return .Err(ErrInvalidPacket("AXFR message must have QR=1"))
+		}
+		if m.rcode != DNS_RCODE_NOERROR {
+			return .Err(ErrInvalidPacket("AXFR message returned non-zero RCODE"))
+		}
+		for rr in m.answers {
+			allAnswers.Push(rr)
+		}
+		i += 1
+	}
+	if allAnswers.Len() < 2 {
+		return .Err(ErrInvalidPacket("AXFR transfer must contain opening and closing SOA records"))
+	}
+	let first = allAnswers[0]
+	if first.rtype.Code() != DNS_TYPE_SOA {
+		return .Err(ErrInvalidPacket("AXFR transfer must start with SOA record"))
+	}
+	let openSoa = try SoaData.FromRecord(first)
+	let origin = NormalizeDnsName(first.name)
+
+	let lastIdx = allAnswers.Len() - 1
+	let last = allAnswers[lastIdx]
+	if last.rtype.Code() != DNS_TYPE_SOA {
+		return .Err(ErrInvalidPacket("AXFR transfer missing closing SOA record"))
+	}
+	let closeSoa = try SoaData.FromRecord(last)
+	if NormalizeDnsName(last.name) != origin || closeSoa.serial != openSoa.serial {
+		return .Err(ErrInvalidPacket("AXFR closing SOA does not match opening SOA"))
+	}
+
+	let zoneRecords = List[DnsRecord].WithCapacity(lastIdx)
+	zoneRecords.Push(first)
+	var ri: I64 = 1
+	for ri < lastIdx {
+		if allAnswers[ri].rtype.Code() == DNS_TYPE_SOA {
+			return .Err(ErrInvalidPacket("AXFR transfer contains unexpected trailing records after closing SOA"))
+		}
+		zoneRecords.Push(allAnswers[ri])
+		ri += 1
+	}
+	Zone.New(origin, openSoa.minimum, zoneRecords)
+}
+
+/// Decodes a 2-byte length-prefixed AXFR TCP stream into a validated `Zone`.
+pub fun DecodeAxfrTcpStream(stream: Slice[U8], limits: DnsLimits) -> Zone ! DnsError {
+	try limits.Validate()
+	if stream.Len() == 0 {
+		return .Err(ErrTruncated("empty AXFR TCP stream"))
+	}
+	let msgs: List[DnsMessage] = []
+	var pos: I64 = 0
+	for pos < stream.Len() {
+		if stream.Len() - pos < 2 {
+			return .Err(ErrTruncated("truncated AXFR TCP frame length"))
+		}
+		let frameLen = try DecodeTcpLength(stream[pos..pos + 2])
+		if frameLen > limits.maxPacketBytes {
+			return .Err(ErrLimitExceeded("AXFR TCP frame exceeds maxPacketBytes"))
+		}
+		pos += 2
+		if stream.Len() - pos < frameLen {
+			return .Err(ErrTruncated("truncated AXFR TCP frame payload"))
+		}
+		let msg = try DecodeMessageWithLimits(stream[pos..pos + frameLen], limits)
+		msgs.Push(msg)
+		pos += frameLen
+	}
+	DecodeAxfrMessages(msgs.AsSlice())
+}

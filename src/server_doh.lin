@@ -1,0 +1,403 @@
+//! RFC 8484 DNS-over-HTTPS (DoH) HTTP/1.1 request/response wire framing and RFC 4648 base64url helpers.
+
+/// Media type for RFC 8484 DNS-over-HTTPS messages.
+pub const DOH_CONTENT_TYPE: String = "application/dns-message"
+
+// ============================================================================
+// RFC 4648 §5 Base64url (unpadded, RFC 8484 §4.1 GET ?dns= wire parameter)
+// ============================================================================
+
+/// Encodes `data` as unpadded RFC 4648 §5 base64url (used by RFC 8484 DoH GET `?dns=`).
+pub fun EncodeBase64UrlNoPad(data: Slice[U8]) -> String {
+	const ALPHABET: Slice[U8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+	let n = data.Len()
+	let out = List[U8].WithCapacity((n * 4 + 2) / 3)
+	var i: I64 = 0
+	for i + 3 <= n {
+		let b0 = data[i] as I64
+		let b1 = data[i + 1] as I64
+		let b2 = data[i + 2] as I64
+		out.Push(ALPHABET[(b0 >> 2) & 0x3F])
+		out.Push(ALPHABET[((b0 & 0x03) << 4) | ((b1 >> 4) & 0x0F)])
+		out.Push(ALPHABET[((b1 & 0x0F) << 2) | ((b2 >> 6) & 0x03)])
+		out.Push(ALPHABET[b2 & 0x3F])
+		i += 3
+	}
+	let rem = n - i
+	if rem == 1 {
+		let b0 = data[i] as I64
+		out.Push(ALPHABET[(b0 >> 2) & 0x3F])
+		out.Push(ALPHABET[(b0 & 0x03) << 4])
+	} else if rem == 2 {
+		let b0 = data[i] as I64
+		let b1 = data[i + 1] as I64
+		out.Push(ALPHABET[(b0 >> 2) & 0x3F])
+		out.Push(ALPHABET[((b0 & 0x03) << 4) | ((b1 >> 4) & 0x0F)])
+		out.Push(ALPHABET[(b1 & 0x0F) << 2])
+	}
+	String.FromBytes(out.AsSlice())
+}
+
+fun DecodeBase64UrlChar(c: U8) -> I64 {
+	if c >= b'A' && c <= b'Z' {
+		return (c - b'A') as I64
+	}
+	if c >= b'a' && c <= b'z' {
+		return 26 + (c - b'a') as I64
+	}
+	if c >= b'0' && c <= b'9' {
+		return 52 + (c - b'0') as I64
+	}
+	if c == b'-' {
+		return 62
+	}
+	if c == b'_' {
+		return 63
+	}
+	-1
+}
+
+/// Decodes unpadded RFC 4648 §5 base64url bytes (strictly rejecting `=` padding and non-zero trailing bits).
+pub fun DecodeBase64UrlNoPad(s: String) -> List[U8] ! DnsError {
+	let raw = s.Bytes()
+	let n = raw.Len()
+	if n == 0 || n % 4 == 1 {
+		return .Err(ErrInvalidPacket("invalid base64url length"))
+	}
+	let out = List[U8].WithCapacity(n * 3 / 4)
+	var i: I64 = 0
+	for i + 4 <= n {
+		let v0 = DecodeBase64UrlChar(raw[i])
+		let v1 = DecodeBase64UrlChar(raw[i + 1])
+		let v2 = DecodeBase64UrlChar(raw[i + 2])
+		let v3 = DecodeBase64UrlChar(raw[i + 3])
+		if v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0 {
+			return .Err(ErrInvalidPacket("invalid base64url character"))
+		}
+		out.Push(((v0 << 2) | (v1 >> 4)) as U8)
+		out.Push((((v1 & 0x0F) << 4) | (v2 >> 2)) as U8)
+		out.Push((((v2 & 0x03) << 6) | v3) as U8)
+		i += 4
+	}
+	let rem = n - i
+	if rem == 2 {
+		let v0 = DecodeBase64UrlChar(raw[i])
+		let v1 = DecodeBase64UrlChar(raw[i + 1])
+		if v0 < 0 || v1 < 0 || (v1 & 0x0F) != 0 {
+			return .Err(ErrInvalidPacket("invalid trailing base64url bits"))
+		}
+		out.Push(((v0 << 2) | (v1 >> 4)) as U8)
+	} else if rem == 3 {
+		let v0 = DecodeBase64UrlChar(raw[i])
+		let v1 = DecodeBase64UrlChar(raw[i + 1])
+		let v2 = DecodeBase64UrlChar(raw[i + 2])
+		if v0 < 0 || v1 < 0 || v2 < 0 || (v2 & 0x03) != 0 {
+			return .Err(ErrInvalidPacket("invalid trailing base64url bits"))
+		}
+		out.Push(((v0 << 2) | (v1 >> 4)) as U8)
+		out.Push((((v1 & 0x0F) << 4) | (v2 >> 2)) as U8)
+	}
+	.Ok(out)
+}
+
+// ============================================================================
+// RFC 8484 DNS-over-HTTPS (DoH) HTTP/1.1 Wire Framing & Dispatcher
+// ============================================================================
+
+/// Decoded RFC 8484 DNS-over-HTTPS HTTP wire request.
+pub struct DohRequest {
+	pub method: String
+	pub path: String
+	pub contentType: String
+	pub accept: String
+	pub wireMessage: List[U8]
+}
+
+/// RFC 8484 DNS-over-HTTPS HTTP wire response.
+pub struct DohResponse {
+	pub statusCode: I64
+	pub contentType: String
+	pub cacheControlMaxAge: ?U32
+	pub wireMessage: List[U8]
+}
+
+fun FindHeaderBoundary(raw: Slice[U8]) -> I64 {
+	var i: I64 = 0
+	let n = raw.Len()
+	for i + 3 < n {
+		if raw[i] == b'\r' && raw[i + 1] == b'\n' && raw[i + 2] == b'\r' && raw[i + 3] == b'\n' {
+			return i
+		}
+		i += 1
+	}
+	-1
+}
+
+struct ParsedHttpHead {
+	startLine: String
+	headers: Map[String, String]
+}
+
+fun ParseHttpHeaders(headStr: String) -> ParsedHttpHead ! DnsError {
+	let raw = headStr.Bytes()
+	let n = raw.Len()
+	var lineEnd: I64 = 0
+	for lineEnd < n && raw[lineEnd] != b'\r' && raw[lineEnd] != b'\n' {
+		lineEnd += 1
+	}
+	if lineEnd == 0 {
+		return .Err(ErrInvalidPacket("empty HTTP start line"))
+	}
+	let startLine = String.FromBytes(raw[0..lineEnd])
+	let headers: Map[String, String] = [:]
+	var pos = lineEnd
+	for pos < n {
+		if raw[pos] == b'\r' || raw[pos] == b'\n' {
+			pos += 1
+			continue
+		}
+		let start = pos
+		for pos < n && raw[pos] != b'\r' && raw[pos] != b'\n' {
+			pos += 1
+		}
+		let line = String.FromBytes(raw[start..pos])
+		var colon: I64 = -1
+		var ci: I64 = 0
+		for ci < line.Len() {
+			if line.ByteAt(ci) == b':' {
+				colon = ci
+				break
+			}
+			ci += 1
+		}
+		if colon <= 0 {
+			return .Err(ErrInvalidPacket("malformed HTTP header line"))
+		}
+		let k = String.FromBytes(line.Bytes()[0..colon]).Trim().ToAsciiLower()
+		let v = String.FromBytes(line.Bytes()[colon + 1..line.Len()]).Trim()
+		headers.Set(k, v)
+	}
+	.Ok(ParsedHttpHead{ startLine: startLine; headers: headers })
+}
+
+fun ExtractDohQueryParam(path: String) -> ?String {
+	let raw = path.Bytes()
+	var qPos: I64 = -1
+	var i: I64 = 0
+	for i < raw.Len() {
+		if raw[i] == b'?' {
+			qPos = i
+			break
+		}
+		i += 1
+	}
+	if qPos < 0 {
+		return .None
+	}
+	var pos = qPos + 1
+	for pos < raw.Len() {
+		var amp = pos
+		for amp < raw.Len() && raw[amp] != b'&' {
+			amp += 1
+		}
+		let seg = String.FromBytes(raw[pos..amp])
+		if seg.StartsWith("dns=") {
+			return .Some(String.FromBytes(seg.Bytes()[4..seg.Len()]))
+		}
+		pos = amp + 1
+	}
+	.None
+}
+
+/// Encodes an RFC 8484 HTTP/1.1 `POST` DoH request carrying `wireQuery`.
+pub fun EncodeDohHttpRequest(host: String, path: String, wireQuery: Slice[U8]) -> List[U8] ! DnsError {
+	if wireQuery.Len() < DNS_HEADER_LEN || wireQuery.Len() > 65535 {
+		return .Err(ErrInvalidPacket("DoH wire query length out of bounds"))
+	}
+	let effPath = if path.Len() == 0 { "/dns-query" } else { path }
+	let head = "POST " + effPath + " HTTP/1.1\r\n" + "Host: " + host + "\r\n" + "Content-Type: " +
+		DOH_CONTENT_TYPE + "\r\n" + "Accept: " + DOH_CONTENT_TYPE + "\r\n" + "Content-Length: " +
+		wireQuery.Len().ToString() + "\r\n\r\n"
+	let out = List[U8].WithCapacity(head.Len() + wireQuery.Len())
+	out.AppendSlice(head.Bytes())
+	out.AppendSlice(wireQuery)
+	.Ok(out)
+}
+
+/// Encodes an RFC 8484 HTTP/1.1 `GET /path?dns=<base64url>` DoH request carrying `wireQuery`.
+pub fun EncodeDohGetHttpRequest(host: String, path: String, wireQuery: Slice[U8]) -> List[U8] ! DnsError {
+	if wireQuery.Len() < DNS_HEADER_LEN || wireQuery.Len() > 65535 {
+		return .Err(ErrInvalidPacket("DoH wire query length out of bounds"))
+	}
+	let effPath = if path.Len() == 0 { "/dns-query" } else { path }
+	let b64 = EncodeBase64UrlNoPad(wireQuery)
+	let head = "GET " + effPath + "?dns=" + b64 + " HTTP/1.1\r\n" + "Host: " + host + "\r\n" + "Accept: " +
+		DOH_CONTENT_TYPE + "\r\n\r\n"
+	let out = List[U8].WithCapacity(head.Len())
+	out.AppendSlice(head.Bytes())
+	.Ok(out)
+}
+
+/// Decodes and validates an RFC 8484 HTTP/1.1 `POST` or `GET` DoH request frame.
+pub fun DecodeDohHttpRequest(rawHttp: Slice[U8], limits: DnsLimits) -> DohRequest ! DnsError {
+	try limits.Validate()
+	let boundary = FindHeaderBoundary(rawHttp)
+	if boundary < 0 {
+		return .Err(ErrTruncated("DoH HTTP request missing header terminator"))
+	}
+	let headStr = String.FromBytes(rawHttp[0..boundary])
+	let parsed = try ParseHttpHeaders(headStr)
+	let startLine = parsed.startLine
+	let headers = parsed.headers
+	let parts = startLine.Split(" ")
+	if parts.Len() < 3 {
+		return .Err(ErrInvalidPacket("malformed DoH HTTP request line"))
+	}
+	let method = parts[0].ToAsciiUpper()
+	let path = parts[1]
+	let contentType = headers.Get("content-type") ?? ""
+	let accept = headers.Get("accept") ?? ""
+	let body = rawHttp[boundary + 4..rawHttp.Len()]
+
+	if method == "POST" {
+		if !contentType.ToAsciiLower().StartsWith(DOH_CONTENT_TYPE) {
+			return .Err(ErrInvalidPacket("DoH POST requires Content-Type: application/dns-message"))
+		}
+		let expectedLen = match headers.Get("content-length") {
+			.Some(clStr) => {
+				let n = try ParseUnsignedU64(clStr, "Content-Length")
+				n as I64
+			}
+			.None => return .Err(ErrInvalidPacket("DoH POST missing Content-Length header"))
+		}
+		if expectedLen > limits.maxPacketBytes {
+			return .Err(ErrLimitExceeded("DoH POST Content-Length exceeds maxPacketBytes"))
+		}
+		if body.Len() < expectedLen {
+			return .Err(ErrTruncated("DoH POST body shorter than Content-Length"))
+		}
+		let wire = List[U8].WithCapacity(expectedLen)
+		wire.AppendSlice(body[0..expectedLen])
+		return .Ok(DohRequest{
+			method: method
+			path: path
+			contentType: contentType
+			accept: accept
+			wireMessage: wire
+		})
+	}
+	if method == "GET" {
+		let dnsParam = match ExtractDohQueryParam(path) {
+			.Some(v) => v
+			.None => return .Err(ErrInvalidPacket("DoH GET missing dns query parameter"))
+		}
+		let wire = try DecodeBase64UrlNoPad(dnsParam)
+		if wire.Len() > limits.maxPacketBytes {
+			return .Err(ErrLimitExceeded("DoH GET decoded message exceeds maxPacketBytes"))
+		}
+		return .Ok(DohRequest{
+			method: method
+			path: path
+			contentType: contentType
+			accept: accept
+			wireMessage: wire
+		})
+	}
+	.Err(ErrInvalidPacket("unsupported DoH HTTP method: " + method))
+}
+
+fun HttpReasonPhrase(status: I64) -> String {
+	if status == 200 {
+		return "OK"
+	}
+	if status == 400 {
+		return "Bad Request"
+	}
+	if status == 415 {
+		return "Unsupported Media Type"
+	}
+	if status == 500 {
+		return "Internal Server Error"
+	}
+	"Status"
+}
+
+/// Encodes an RFC 8484 HTTP/1.1 DoH response frame.
+pub fun EncodeDohHttpResponse(resp: DohResponse) -> List[U8] ! DnsError {
+	if resp.wireMessage.Len() > 65535 {
+		return .Err(ErrLimitExceeded("DoH response message exceeds 65535 bytes"))
+	}
+	let ct = if resp.contentType.Len() == 0 {
+		DOH_CONTENT_TYPE
+	} else {
+		resp.contentType
+	}
+	let sb = StringBuilder.New()
+	sb.Append("HTTP/1.1 ")
+	sb.Append(resp.statusCode.ToString())
+	sb.Append(" ")
+	sb.Append(HttpReasonPhrase(resp.statusCode))
+	sb.Append("\r\nContent-Type: ")
+	sb.Append(ct)
+	sb.Append("\r\n")
+	if let .Some(maxAge) = resp.cacheControlMaxAge {
+		sb.Append("Cache-Control: max-age=")
+		sb.Append((maxAge as I64).ToString())
+		sb.Append("\r\n")
+	}
+	sb.Append("Content-Length: ")
+	sb.Append(resp.wireMessage.Len().ToString())
+	sb.Append("\r\n\r\n")
+	let head = sb.Build()
+	let out = List[U8].WithCapacity(head.Len() + resp.wireMessage.Len())
+	out.AppendSlice(head.Bytes())
+	out.AppendSlice(resp.wireMessage.AsSlice())
+	.Ok(out)
+}
+
+/// Decodes an RFC 8484 HTTP/1.1 DoH response frame.
+pub fun DecodeDohHttpResponse(rawHttp: Slice[U8], limits: DnsLimits) -> DohResponse ! DnsError {
+	try limits.Validate()
+	let boundary = FindHeaderBoundary(rawHttp)
+	if boundary < 0 {
+		return .Err(ErrTruncated("DoH HTTP response missing header terminator"))
+	}
+	let headStr = String.FromBytes(rawHttp[0..boundary])
+	let parsed = try ParseHttpHeaders(headStr)
+	let parts = parsed.startLine.Split(" ")
+	if parts.Len() < 2 {
+		return .Err(ErrInvalidPacket("malformed DoH HTTP status line"))
+	}
+	let status = try ParseUnsignedU64(parts[1], "HTTP status code") as I64
+	let headers = parsed.headers
+	let ct = headers.Get("content-type") ?? ""
+	let body = rawHttp[boundary + 4..rawHttp.Len()]
+	let bodyLen = match headers.Get("content-length") {
+		.Some(clStr) => try ParseUnsignedU64(clStr, "Content-Length") as I64
+		.None => body.Len()
+	}
+	if bodyLen > limits.maxPacketBytes {
+		return .Err(ErrLimitExceeded("DoH HTTP response body exceeds maxPacketBytes"))
+	}
+	if body.Len() < bodyLen {
+		return .Err(ErrTruncated("DoH HTTP response body truncated"))
+	}
+	var maxAge: ?U32 = .None
+	if let .Some(cc) = headers.Get("cache-control") {
+		let lower = cc.ToAsciiLower()
+		if lower.StartsWith("max-age=") {
+			let numStr = String.FromBytes(lower.Bytes()[8..lower.Len()])
+			if let .Ok(v) = ParseU32Val(numStr, "max-age") {
+				maxAge = .Some(v)
+			}
+		}
+	}
+	let wire = List[U8].WithCapacity(bodyLen)
+	wire.AppendSlice(body[0..bodyLen])
+	.Ok(DohResponse{
+		statusCode: status
+		contentType: ct
+		cacheControlMaxAge: maxAge
+		wireMessage: wire
+	})
+}
