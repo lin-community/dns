@@ -1,0 +1,196 @@
+//! Target-gated (`BuildTarget.HAS_NET`) DNS client address parsing, I/O, and error mapping helpers.
+
+@file:When(BuildTarget.HAS_NET)
+
+import std.io
+import std.net
+import std.rand
+import std.strings
+import std.time
+import tls
+
+struct HostPort {
+	host: String
+	port: I64
+}
+
+fun BindUdpClientSocket(addr: net.SocketAddr) -> net.UdpSocket ! DnsError {
+	let bindIp = if addr.ip.IsV6() {
+		net.IpAddr.UnspecifiedV6()
+	} else {
+		net.IpAddr.UnspecifiedV4()
+	}
+	match net.UdpSocket.Bind(net.SocketAddr.New(bindIp, 0u16)) {
+		.Ok(s) => .Ok(s)
+		.Err(e) => .Err(ErrNetwork("udp bind failed: " + e.ToString()))
+	}
+}
+
+fun NextTxid() -> U16 ! DnsError {
+	match rand.U64() {
+		.Ok(v) => .Ok((v & 0xFFFFu64) as U16)
+		.Err(e) => .Err(ErrNetwork("CSPRNG failed generating DNS txid: " + e.ToString()))
+	}
+}
+
+fun MsToDuration(ms: I64) -> time.Duration {
+	if ms > 0 {
+		time.Duration.FromMillis(ms)
+	} else {
+		time.Duration.Zero()
+	}
+}
+
+fun IsTimeoutIoError(e: io.IoError) -> Bool {
+	match e.kind {
+		.TimedOut => true
+		_ => e.ToString().ToAsciiLower().Contains("timed out")
+	}
+}
+
+fun MapIoError(prefix: String, e: io.IoError) -> DnsError {
+	if IsTimeoutIoError(e) {
+		return ErrTimeout(prefix + ": " + e.ToString())
+	}
+	ErrNetwork(prefix + ": " + e.ToString())
+}
+
+fun MapTlsError(msg: String) -> DnsError {
+	if msg.ToAsciiLower().Contains("timed out") {
+		return ErrTimeout(msg)
+	}
+	ErrTls(msg)
+}
+
+fun ReadTcpExact(var tcp: net.TcpStream, n: I64) -> List[U8] ! DnsError {
+	let out = List[U8].WithCapacity(n)
+	for out.Len() < n {
+		let need = n - out.Len()
+		let ask = if need > 4096 { 4096 } else { need }
+		match tcp.Read(out, ask) {
+			.Ok(got) => {
+				if got == 0 {
+					return .Err(ErrTruncated("unexpected EOF reading TCP DNS message"))
+				}
+			}
+			.Err(e) => return .Err(MapIoError("tcp read failed", e))
+		}
+	}
+	.Ok(out)
+}
+
+fun ReadTlsExact(var stream: tls.TlsStream, n: I64) -> List[U8] ! DnsError {
+	let out = List[U8].WithCapacity(n)
+	for out.Len() < n {
+		let need = n - out.Len()
+		match stream.Read(need) {
+			.Ok(chunk) => {
+				if chunk.Len() == 0 {
+					return .Err(ErrTruncated("unexpected EOF reading DoT DNS message"))
+				}
+				out.AppendSlice(chunk.AsSlice())
+			}
+			.Err(e) => return .Err(MapTlsError(e))
+		}
+	}
+	.Ok(out)
+}
+
+fun ParsePort(s: String) -> I64 ! DnsError {
+	let trimmed = s.Trim()
+	if trimmed.Len() == 0 {
+		return .Err(ErrInvalidPacket("empty port"))
+	}
+	let p = match I64.Parse(trimmed) {
+		.Some(v) => v
+		.None => return .Err(ErrInvalidPacket("invalid port: " + s))
+	}
+	if p <= 0 || p > 65535 {
+		return .Err(ErrInvalidPacket("port out of range: " + p.ToString()))
+	}
+	.Ok(p)
+}
+
+fun ParseBracketedHostPort(s: String, defaultPort: I64) -> HostPort ! DnsError {
+	var closeIdx: I64 = -1
+	var i: I64 = 1
+	for i < s.Len() {
+		if s.ByteAt(i) == b']' {
+			closeIdx = i
+			break
+		}
+		i += 1
+	}
+	if closeIdx < 0 {
+		return .Err(ErrInvalidPacket("unclosed IPv6 bracket in server address"))
+	}
+	let host = String.FromBytes(s.Bytes()[1..closeIdx])
+	if closeIdx + 1 == s.Len() {
+		return .Ok(HostPort{ host: host; port: defaultPort })
+	}
+	if s.ByteAt(closeIdx + 1) != b':' {
+		return .Err(ErrInvalidPacket("expected ':' after closing bracket in server address"))
+	}
+	let portStr = String.FromBytes(s.Bytes()[closeIdx + 2..s.Len()])
+	let port = try ParsePort(portStr)
+	.Ok(HostPort{ host: host; port: port })
+}
+
+fun ParseHostPort(server: String, defaultPort: I64) -> HostPort ! DnsError {
+	let s = server.Trim()
+	if s.Len() == 0 {
+		return .Err(ErrInvalidPacket("DNS server address is empty"))
+	}
+	if s.ByteAt(0) == b'[' {
+		return ParseBracketedHostPort(s, defaultPort)
+	}
+	var colonCount: I64 = 0
+	var lastColon: I64 = -1
+	var i: I64 = 0
+	for i < s.Len() {
+		if s.ByteAt(i) == b':' {
+			colonCount += 1
+			lastColon = i
+		}
+		i += 1
+	}
+	if colonCount == 0 || colonCount > 1 {
+		// Hostname without port or bare IPv6 literal without port.
+		return .Ok(HostPort{ host: s; port: defaultPort })
+	}
+	if lastColon == 0 || lastColon + 1 >= s.Len() {
+		return .Err(ErrInvalidPacket("invalid host:port server address"))
+	}
+	let host = String.FromBytes(s.Bytes()[0..lastColon])
+	let portStr = String.FromBytes(s.Bytes()[lastColon + 1..s.Len()])
+	let port = try ParsePort(portStr)
+	.Ok(HostPort{ host: host; port: port })
+}
+
+fun ParseServerAddr(server: String, defaultPort: U16) -> net.SocketAddr ! DnsError {
+	let hp = try ParseHostPort(server, defaultPort as I64)
+	match net.SocketAddr.FromHostPort(hp.host, hp.port as U16) {
+		.Some(sa) => .Ok(sa)
+		.None => .Err(ErrInvalidPacket("expected IP literal server address, got: " + hp.host))
+	}
+}
+
+fun GetHeaderIgnoreCase(headers: Map[String, String], key: String) -> ?String {
+	let lk = key.ToAsciiLower()
+	for k, v in headers {
+		if k.ToAsciiLower() == lk {
+			return .Some(v)
+		}
+	}
+	.None
+}
+
+fun ClampDnsBatchSize(n: I64) -> I64 {
+	if n <= 0 {
+		return 1
+	}
+	if n > MAX_UDP_BATCH_SIZE {
+		return MAX_UDP_BATCH_SIZE
+	}
+	n
+}

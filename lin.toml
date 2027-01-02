@@ -1,6 +1,6 @@
 [package]
 name = "dns"
-version = "0.1.6"
+version = "0.1.7"
 lin = ">=0.22.0"
 entry = "src"
 description = "Pure-Lin RFC 1035 DNS codec (Sans-IO) and client with UDP (EDNS0 + TC=1 TCP fallback), DNS-over-TLS (RFC 7858), and DNS-over-HTTPS (RFC 8484)."

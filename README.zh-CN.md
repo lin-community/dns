@@ -6,7 +6,7 @@
 
 ## 核心特性
 
-- **纯 Sans-IO RFC 1035 编解码器**（`errors.lin`、`types.lin`、`codec.lin`、`codec_decode.lin`）：
+- **纯 Sans-IO RFC 1035 编解码器**（`errors.lin`、`types.lin`、`codec.lin`、`codec_query.lin`、`codec_compress.lin`、`codec_name.lin`、`codec_decode.lin`）：
   - 零 I/O、零系统时钟、零全局可变状态、零 `unsafe`
   - 支持记录类型：`A`、`AAAA`、`CNAME`、`MX`、`TXT`（多段 character-string）、`SRV`、`PTR`、`NS`、`OPT`（EDNS0），以及保留未知类型的 `RecordData.Raw`
   - 严格压缩指针环检测（自指、互指、多跳环）与栈上已访问偏移表，默认 `maxPointerJumps = 16` 防 DoS
@@ -17,7 +17,7 @@
 - **防欺骗与防缓存投毒校验**：
   - `ValidateResponse` / `DnsMessage.ValidateResponseFor` 强制校验 **`QR == 1`**、**`txid` 匹配**及单条回显 **`Question` 完全一致**（ASCII 大小写不敏感、忽略末尾点）
   - UDP 客户端同时校验应答来源 IP 与端口与目标服务端一致
-- **客户端传输层**（`client.lin`，`@file:When(BuildTarget.HAS_NET)`）：
+- **客户端传输层**（`client.lin`、`client_net.lin`、`client_batch.lin`，`@file:When(BuildTarget.HAS_NET)`）：
   - `QueryUdp`：CSPRNG 随机 `txid`、默认 4096 B 接收缓冲、可选 EDNS0 `OPT` 记录、超时重试，遇 `TC=1` 自动回退 TCP
   - `QueryTcp`：RFC 1035 §4.2.2 2 字节长度前缀 TCP 查询
   - `QueryDot`：RFC 7858 DNS-over-TLS（默认端口 `853`），默认严格校验 TLS 1.3 证书链与主机名
@@ -81,27 +81,28 @@ let dohResp = try dotClient.QueryDoh("https://dns.example.com/dns-query", "examp
 ```sh
 lin fetch .
 lin fmt --check .
-lin check --deny-warnings .
+lin check --deny-warnings --include-tests .
 lin test --no-cache -v .
+lin test --no-cache --opt speed -v .
 lin test --no-cache --race -v .
-lin bench . --samples 5 --time 200ms
+lin bench --opt speed --time 100ms --samples 3 .
 ```
 
-## 性能基线（`0.1.4` → `0.1.5`）
+## 性能基线（`0.1.6` → `0.1.7`）
 
-在 Apple M6（`aarch64-macos`）上使用 [Lin](https://github.com/linlang-dev/lin) `0.22.0-rc.1` 执行 `lin bench . --samples 5 --time 200ms` 实测：
+在 `aarch64-macos` 上使用 [Lin](https://github.com/linlang-dev/lin) `0.22.0` 执行 `lin bench --opt speed --time 100ms --samples 3 --compare pre_opt .` 实测：
 
-| 基准项 | `0.1.4` 基线 | `0.1.5` | 吞吐（`0.1.5`） | 分配（`0.1.5`） | 加速比 |
+| 基准项 | `0.1.6` 基线 | `0.1.7` | 变化 | 吞吐（`0.1.7`） | 分配（`0.1.7`） |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `BenchEncodeQueryInto` 对比 `BenchEncodeQuery` | 592.6 ns（2 allocs） | **119.8 ns** | — | **0 B / 0** | **4.95×** |
-| `BenchEncodeQuery` | 592.6 ns | **356.6 ns** | — | 92 B / 2 | **1.66×** |
-| `BenchDecodeSrvResponse` | 1.6 us（9 allocs） | **1.1 us** | — | 334 B / 8 | **1.45×** |
-| `BenchDecodeAResponse` | 1.3 us（8 allocs） | **976.2 ns** | — | 304 B / 7 | **1.33×** |
-| `BenchDecodeNameInto` | — | **161.9 ns** | **382.9 MB/s** | **0 B / 0** | 零分配 |
-| `BenchDecodeHeader` | — | **15.8 ns** | **726.3 MB/s** | **0 B / 0** | 零分配 |
-| `BenchValidateResponse` | — | **44.9 ns** | — | **0 B / 0** | 零分配 |
-| `BenchEncodeMessageCompressedInto` | — | **2.4 us** | **36.0 MB/s** | **0 B / 0** | 零分配 |
-| `BenchDecodeCompressedName`（8 跳后向指针） | — | **2.4 us** | **34.2 MB/s** | 688 B / 14 | RFC 1035 §4.1.4 |
+| `BenchEncodeMessageCompressedInto` | 3.0 us | **1.4 us** | **-52.2%** | **60.0 MB/s** | **0 B / 0** |
+| `BenchEncodeQueryInto` | 134.0 ns | **72.7 ns** | **-45.8%** | — | **0 B / 0** |
+| `BenchDecodeCompressedName`（8 跳后向指针） | 2.6 us | **2.1 us** | **-20.8%** | **39.2 MB/s** | 694 B / 14 |
+| `BenchEncodeQuery` | 377.9 ns | **308.7 ns** | **-18.3%** | — | 92 B / 2 |
+| `BenchDecodeHeader` | 15.4 ns | **13.0 ns** | **-15.4%** | **877.4 MB/s** | **0 B / 0** |
+| `BenchValidateResponse` | 57.1 ns | **50.1 ns** | **-12.3%** | — | **0 B / 0** |
+| `BenchDecodeSrvResponse` | 1.2 us | **1.1 us** | **-10.3%** | — | 335 B / 8 |
+| `BenchDecodeNameInto` | 160.1 ns | **144.2 ns** | **-9.9%** | **429.8 MB/s** | **0 B / 0** |
+| `BenchDecodeAResponse` | 1.0 us | **934.2 ns** | **-9.5%** | — | 307 B / 7 |
 
 > 所有基准测试均保留完整的 RFC 1035 §4.1.4 严格后向压缩指针环检测与长度/预算校验，并轮转多组确定性样本。共享宿主机的中位数耗时可能随调度负载波动。
 

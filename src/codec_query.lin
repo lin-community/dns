@@ -1,0 +1,280 @@
+//! Pure Sans-IO RFC 1035 domain-name and stack-staged zero-allocation query encoders.
+
+const ENCODE_ERR_NAME_LEN: I64 = -1
+const ENCODE_ERR_CTRL_BYTE: I64 = -2
+const ENCODE_ERR_EMPTY_LABEL: I64 = -3
+const ENCODE_ERR_LABEL_LEN: I64 = -4
+const ENCODE_ERR_TRAILING_EMPTY: I64 = -5
+
+fun NameEncodeError(code: I64) -> DnsError {
+	if code == ENCODE_ERR_NAME_LEN {
+		return ErrLimitExceeded("domain name exceeds 255 wire bytes")
+	}
+	if code == ENCODE_ERR_CTRL_BYTE {
+		return ErrInvalidPacket("domain name contains control or null byte")
+	}
+	if code == ENCODE_ERR_EMPTY_LABEL {
+		return ErrInvalidPacket("domain name contains empty label")
+	}
+	if code == ENCODE_ERR_LABEL_LEN {
+		return ErrLimitExceeded("domain label exceeds 63 bytes")
+	}
+	ErrInvalidPacket("domain name contains trailing empty label")
+}
+
+/// Single-pass `@NoGC` domain name encoder writing RFC 1035 labels into `buf[0..wpos]`.
+/// Returns positive wire length on success, or negative `ENCODE_ERR_*` code on failure.
+@NoGC
+fun EncodeNameToBuf(raw: Slice[U8], var buf: Array[U8, 256]) -> I64 {
+	var end = raw.Len()
+	if end > 0 && raw[end - 1] == b'.' {
+		end -= 1
+	}
+	if end == 0 {
+		buf[0] = 0u8
+		return 1
+	}
+	if end + 2 > MAX_DNS_NAME_WIRE_LEN {
+		return ENCODE_ERR_NAME_LEN
+	}
+	var labelLenPos: I64 = 0
+	var wpos: I64 = 1
+	var labelLen: I64 = 0
+	var pos: I64 = 0
+	for pos < end {
+		let ch = raw[pos]
+		if ch == b'.' {
+			if labelLen == 0 {
+				return ENCODE_ERR_EMPTY_LABEL
+			}
+			if labelLen > MAX_DNS_LABEL_LEN {
+				return ENCODE_ERR_LABEL_LEN
+			}
+			buf[labelLenPos] = labelLen as U8
+			labelLenPos = wpos
+			wpos += 1
+			labelLen = 0
+			pos += 1
+			if pos == end {
+				return ENCODE_ERR_TRAILING_EMPTY
+			}
+			continue
+		}
+		if ch < 0x20u8 || ch == 0x7Fu8 {
+			return ENCODE_ERR_CTRL_BYTE
+		}
+		buf[wpos] = ch
+		wpos += 1
+		labelLen += 1
+		pos += 1
+	}
+	if labelLen == 0 {
+		return ENCODE_ERR_EMPTY_LABEL
+	}
+	if labelLen > MAX_DNS_LABEL_LEN {
+		return ENCODE_ERR_LABEL_LEN
+	}
+	buf[labelLenPos] = labelLen as U8
+	buf[wpos] = 0u8
+	wpos + 1
+}
+
+/// Single-pass `@NoGC` RFC 1035 query encoder for common short names (`<= 44B`, no EDNS0)
+/// using a 64-byte stack buffer.
+@NoGC
+fun EncodeShortQueryToBuf(txid: U16, raw: Slice[U8], end: I64, qtypeCode: U16, var pkt: Array[U8, 64]) -> I64 {
+	pkt[0] = ((txid >> 8u16) & 0xFFu16) as U8
+	pkt[1] = (txid & 0xFFu16) as U8
+	pkt[2] = 0x01u8 // Flags: RD=1 (0x0100)
+	pkt[5] = 1u8 // QDCOUNT = 1
+
+	var wpos: I64 = DNS_HEADER_LEN
+	if end == 0 {
+		pkt[wpos] = 0u8
+		pkt[wpos + 1] = ((qtypeCode >> 8u16) & 0xFFu16) as U8
+		pkt[wpos + 2] = (qtypeCode & 0xFFu16) as U8
+		pkt[wpos + 4] = 1u8 // DNS_CLASS_IN
+		return wpos + 5
+	}
+	var labelLenPos = wpos
+	wpos += 1
+	var labelLen: I64 = 0
+	var pos: I64 = 0
+	for pos < end {
+		let ch = raw[pos]
+		if ch == b'.' {
+			if labelLen == 0 {
+				return ENCODE_ERR_EMPTY_LABEL
+			}
+			pkt[labelLenPos] = labelLen as U8
+			labelLenPos = wpos
+			wpos += 1
+			labelLen = 0
+			pos += 1
+			if pos == end {
+				return ENCODE_ERR_TRAILING_EMPTY
+			}
+			continue
+		}
+		if ch < 0x20u8 || ch == 0x7Fu8 {
+			return ENCODE_ERR_CTRL_BYTE
+		}
+		pkt[wpos] = ch
+		wpos += 1
+		labelLen += 1
+		pos += 1
+	}
+	if labelLen == 0 {
+		return ENCODE_ERR_EMPTY_LABEL
+	}
+	pkt[labelLenPos] = labelLen as U8
+	pkt[wpos] = 0u8
+	wpos += 1
+	pkt[wpos] = ((qtypeCode >> 8u16) & 0xFFu16) as U8
+	pkt[wpos + 1] = (qtypeCode & 0xFFu16) as U8
+	pkt[wpos + 3] = 1u8 // DNS_CLASS_IN
+	wpos + 4
+}
+
+@NoGC
+fun AppendQueryTail(qtypeCode: U16, ednsUdpSize: I64, addOpt: Bool, wpos: I64, var pkt: Array[U8, 288]) -> I64 {
+	var out = wpos
+	pkt[out] = ((qtypeCode >> 8u16) & 0xFFu16) as U8
+	pkt[out + 1] = (qtypeCode & 0xFFu16) as U8
+	pkt[out + 3] = 1u8 // DNS_CLASS_IN
+	out += 4
+	if addOpt {
+		let optCode = RecordType.OPT.Code()
+		pkt[out + 1] = ((optCode >> 8u16) & 0xFFu16) as U8
+		pkt[out + 2] = (optCode & 0xFFu16) as U8
+		pkt[out + 3] = ((ednsUdpSize >> 8) & 0xFF) as U8
+		pkt[out + 4] = (ednsUdpSize & 0xFF) as U8
+		out += 11
+	}
+	out
+}
+
+/// Single-pass `@NoGC` RFC 1035 query encoder writing header + QNAME + QTYPE/QCLASS + optional OPT
+/// into stack buffer `pkt[0..wpos]`. Returns positive wire length or negative `ENCODE_ERR_*`.
+@NoGC
+fun EncodeQueryToBuf(txid: U16, raw: Slice[U8], qtypeCode: U16, ednsUdpSize: I64, var pkt: Array[U8, 288]) -> I64 {
+	let addOpt = ednsUdpSize > 512
+	var end = raw.Len()
+	if end > 0 && raw[end - 1] == b'.' {
+		end -= 1
+	}
+	if end > 0 && end + 2 > MAX_DNS_NAME_WIRE_LEN {
+		return ENCODE_ERR_NAME_LEN
+	}
+	pkt[0] = ((txid >> 8u16) & 0xFFu16) as U8
+	pkt[1] = (txid & 0xFFu16) as U8
+	pkt[2] = 0x01u8 // Flags: RD=1 (0x0100)
+	pkt[5] = 1u8 // QDCOUNT = 1
+	pkt[11] = if addOpt { 1u8 } else { 0u8 }
+
+	var wpos: I64 = DNS_HEADER_LEN
+	if end == 0 {
+		pkt[wpos] = 0u8
+		return AppendQueryTail(qtypeCode, ednsUdpSize, addOpt, wpos + 1, var pkt)
+	}
+	var labelLenPos = wpos
+	wpos += 1
+	var labelLen: I64 = 0
+	var pos: I64 = 0
+	for pos < end {
+		let ch = raw[pos]
+		if ch == b'.' {
+			if labelLen == 0 {
+				return ENCODE_ERR_EMPTY_LABEL
+			}
+			if labelLen > MAX_DNS_LABEL_LEN {
+				return ENCODE_ERR_LABEL_LEN
+			}
+			pkt[labelLenPos] = labelLen as U8
+			labelLenPos = wpos
+			wpos += 1
+			labelLen = 0
+			pos += 1
+			if pos == end {
+				return ENCODE_ERR_TRAILING_EMPTY
+			}
+			continue
+		}
+		if ch < 0x20u8 || ch == 0x7Fu8 {
+			return ENCODE_ERR_CTRL_BYTE
+		}
+		pkt[wpos] = ch
+		wpos += 1
+		labelLen += 1
+		pos += 1
+	}
+	if labelLen == 0 {
+		return ENCODE_ERR_EMPTY_LABEL
+	}
+	if labelLen > MAX_DNS_LABEL_LEN {
+		return ENCODE_ERR_LABEL_LEN
+	}
+	pkt[labelLenPos] = labelLen as U8
+	pkt[wpos] = 0u8
+	AppendQueryTail(qtypeCode, ednsUdpSize, addOpt, wpos + 1, var pkt)
+}
+
+/// Encodes a domain name in uncompressed RFC 1035 label format, enforcing label `<= 63 B` and wire name `<= 255 B`.
+pub fun EncodeName(name: String, out: List[U8]) -> Unit ! DnsError {
+	var buf = Array[U8, 256].Zero()
+	let n = EncodeNameToBuf(name.Bytes(), var buf)
+	if n < 0 {
+		return .Err(NameEncodeError(n))
+	}
+	out.AppendSlice(buf.AsSlice()[0..n])
+	.Ok(.())
+}
+
+/// Appends an RFC 1035 query (with optional RFC 6891 EDNS0 `OPT` record when `ednsUdpSize > 512`)
+/// into reusable buffer `out`. Performs zero heap allocations when `out` has sufficient capacity.
+pub fun EncodeQueryInto(
+	txid: U16,
+	name: String,
+	qtype: RecordType,
+	ednsUdpSize: I64,
+	out: List[U8],
+) -> Unit ! DnsError {
+	if ednsUdpSize < 0 || ednsUdpSize > 65535 {
+		return .Err(ErrLimitExceeded("ednsUdpSize must be in 0..=65535"))
+	}
+	let raw = name.Bytes()
+	var end = raw.Len()
+	if end > 0 && raw[end - 1] == b'.' {
+		end -= 1
+	}
+	if ednsUdpSize <= 512 && end <= 44 {
+		var shortPkt = Array[U8, 64].Zero()
+		let wpos = EncodeShortQueryToBuf(txid, raw, end, qtype.Code(), var shortPkt)
+		if wpos < 0 {
+			return .Err(NameEncodeError(wpos))
+		}
+		out.AppendSlice(shortPkt.AsSlice()[0..wpos])
+		return .Ok(.())
+	}
+	var pkt = Array[U8, 288].Zero()
+	let wpos = EncodeQueryToBuf(txid, raw, qtype.Code(), ednsUdpSize, var pkt)
+	if wpos < 0 {
+		return .Err(NameEncodeError(wpos))
+	}
+	out.AppendSlice(pkt.AsSlice()[0..wpos])
+	.Ok(.())
+}
+
+/// Encodes a standard RFC 1035 recursion-desired query (`RD=1`, `QDCOUNT=1`, `QCLASS=IN`).
+pub fun EncodeQuery(txid: U16, name: String, qtype: RecordType) -> List[U8] ! DnsError {
+	EncodeQueryWithEdns(txid, name, qtype, 0)
+}
+
+/// Encodes an RFC 1035 query, optionally appending an RFC 6891 EDNS0 `OPT` record when `ednsUdpSize > 512`.
+pub fun EncodeQueryWithEdns(txid: U16, name: String, qtype: RecordType, ednsUdpSize: I64) -> List[U8] ! DnsError {
+	let addOpt = ednsUdpSize > 512
+	let cap = DNS_HEADER_LEN + name.Len() + 2 + 4 + (if addOpt { 11 } else { 0 })
+	let out = List[U8].WithCapacity(cap)
+	try EncodeQueryInto(txid, name, qtype, ednsUdpSize, out)
+	.Ok(out)
+}

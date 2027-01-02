@@ -6,7 +6,7 @@ Pure-Lin **RFC 1035** DNS wire codec (Sans-IO) and target-gated (`BuildTarget.HA
 
 ## Features
 
-- **Pure Sans-IO RFC 1035 Codec** (`errors.lin`, `types.lin`, `codec.lin`, `codec_decode.lin`):
+- **Pure Sans-IO RFC 1035 Codec** (`errors.lin`, `types.lin`, `codec.lin`, `codec_query.lin`, `codec_compress.lin`, `codec_name.lin`, `codec_decode.lin`):
   - Zero I/O, zero system clock, zero global mutable state, zero `unsafe`
   - Resource records: `A`, `AAAA`, `CNAME`, `MX`, `TXT` (multi-segment character-strings), `SRV`, `PTR`, `NS`, `OPT` (EDNS0), plus opaque `RecordData.Raw` preservation for unknown types
   - Strict compression pointer loop detection (self-referential, mutual, and multi-hop cycles) with stack-tracked visited offsets and configurable `maxPointerJumps` (default `16`)
@@ -17,7 +17,7 @@ Pure-Lin **RFC 1035** DNS wire codec (Sans-IO) and target-gated (`BuildTarget.HA
 - **Anti-Spoofing Validation**:
   - `ValidateResponse` / `DnsMessage.ValidateResponseFor` enforces **`QR == 1`**, exact **`txid` match**, and exact single echoed **`Question` match** (ASCII case-insensitive with trailing-dot normalization)
   - UDP client also verifies responder source IP and port match the queried server
-- **Client Transports** (`client.lin`, `@file:When(BuildTarget.HAS_NET)`):
+- **Client Transports** (`client.lin`, `client_net.lin`, `client_batch.lin`, `@file:When(BuildTarget.HAS_NET)`):
   - `QueryUdp`: CSPRNG `txid`, 4096 B default receive buffer, optional EDNS0 `OPT` RR, retry on timeout, automatic `TC=1` → TCP fallback
   - `QueryTcp`: RFC 1035 §4.2.2 2-byte length-prefixed query/response over TCP
   - `QueryDot`: RFC 7858 DNS-over-TLS (default port `853`) with strict TLS 1.3 certificate and hostname verification by default
@@ -81,27 +81,28 @@ All network E2E tests bind ephemeral loopback ports (`127.0.0.1:0`) with zero ex
 ```sh
 lin fetch .
 lin fmt --check .
-lin check --deny-warnings .
+lin check --deny-warnings --include-tests .
 lin test --no-cache -v .
+lin test --no-cache --opt speed -v .
 lin test --no-cache --race -v .
-lin bench . --samples 5 --time 200ms
+lin bench --opt speed --time 100ms --samples 3 .
 ```
 
-## Performance Baselines (`0.1.4` → `0.1.5`)
+## Performance Baselines (`0.1.6` → `0.1.7`)
 
-Measured with [Lin](https://github.com/linlang-dev/lin) `0.22.0-rc.1` on Apple M6 (`aarch64-macos`) via `lin bench . --samples 5 --time 200ms`:
+Measured with [Lin](https://github.com/linlang-dev/lin) `0.22.0` on `aarch64-macos` via `lin bench --opt speed --time 100ms --samples 3 --compare pre_opt .`:
 
-| Benchmark | `0.1.4` Baseline | `0.1.5` | Throughput (`0.1.5`) | Allocs (`0.1.5`) | Speedup |
+| Benchmark | `0.1.6` Baseline | `0.1.7` | Delta | Throughput (`0.1.7`) | Allocs (`0.1.7`) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `BenchEncodeQueryInto` vs `BenchEncodeQuery` | 592.6 ns (2 allocs) | **119.8 ns** | — | **0 B / 0** | **4.95×** |
-| `BenchEncodeQuery` | 592.6 ns | **356.6 ns** | — | 92 B / 2 | **1.66×** |
-| `BenchDecodeSrvResponse` | 1.6 us (9 allocs) | **1.1 us** | — | 334 B / 8 | **1.45×** |
-| `BenchDecodeAResponse` | 1.3 us (8 allocs) | **976.2 ns** | — | 304 B / 7 | **1.33×** |
-| `BenchDecodeNameInto` | — | **161.9 ns** | **382.9 MB/s** | **0 B / 0** | zero-alloc |
-| `BenchDecodeHeader` | — | **15.8 ns** | **726.3 MB/s** | **0 B / 0** | zero-alloc |
-| `BenchValidateResponse` | — | **44.9 ns** | — | **0 B / 0** | zero-alloc |
-| `BenchEncodeMessageCompressedInto` | — | **2.4 us** | **36.0 MB/s** | **0 B / 0** | zero-alloc |
-| `BenchDecodeCompressedName` (8-hop backward) | — | **2.4 us** | **34.2 MB/s** | 688 B / 14 | RFC 1035 §4.1.4 |
+| `BenchEncodeMessageCompressedInto` | 3.0 us | **1.4 us** | **-52.2%** | **60.0 MB/s** | **0 B / 0** |
+| `BenchEncodeQueryInto` | 134.0 ns | **72.7 ns** | **-45.8%** | — | **0 B / 0** |
+| `BenchDecodeCompressedName` (8-hop backward) | 2.6 us | **2.1 us** | **-20.8%** | **39.2 MB/s** | 694 B / 14 |
+| `BenchEncodeQuery` | 377.9 ns | **308.7 ns** | **-18.3%** | — | 92 B / 2 |
+| `BenchDecodeHeader` | 15.4 ns | **13.0 ns** | **-15.4%** | **877.4 MB/s** | **0 B / 0** |
+| `BenchValidateResponse` | 57.1 ns | **50.1 ns** | **-12.3%** | — | **0 B / 0** |
+| `BenchDecodeSrvResponse` | 1.2 us | **1.1 us** | **-10.3%** | — | 335 B / 8 |
+| `BenchDecodeNameInto` | 160.1 ns | **144.2 ns** | **-9.9%** | **429.8 MB/s** | **0 B / 0** |
+| `BenchDecodeAResponse` | 1.0 us | **934.2 ns** | **-9.5%** | — | 307 B / 7 |
 
 > All benchmarks keep strict RFC 1035 §4.1.4 backward-only compression pointer loop detection and length/budget checks enabled and rotate across deterministic samples. Shared-host latency medians vary with scheduler load.
 

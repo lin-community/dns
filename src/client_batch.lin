@@ -1,0 +1,374 @@
+//! Target-gated (`BuildTarget.HAS_NET`) batch UDP DNS client burst path and `DnsUdpServer`.
+
+@file:When(BuildTarget.HAS_NET)
+
+import std.net
+import std.time
+
+fun ContainsTxid(txids: List[U16], candidate: U16) -> Bool {
+	var k: I64 = 0
+	for k < txids.Len() {
+		if txids[k] == candidate {
+			return true
+		}
+		k += 1
+	}
+	false
+}
+
+fun AllocateUniqueTxid(txids: List[U16]) -> U16 ! DnsError {
+	var txid = try NextTxid()
+	var tries: I64 = 0
+	for tries < 64 && ContainsTxid(txids, txid) {
+		txid = (txid as I64 + 1 & 0xFFFF) as U16
+		tries += 1
+	}
+	.Ok(txid)
+}
+
+fun SendAllBatchDgrams(var sock: net.UdpSocket, dgrams: Slice[net.UdpDatagram], errPrefix: String) -> Unit ! DnsError {
+	let totalOut = dgrams.Len()
+	var sent: I64 = 0
+	for sent < totalOut {
+		match sock.SendToBatch(dgrams[sent..totalOut]) {
+			.Ok(n) => {
+				if n <= 0 {
+					break
+				}
+				sent += n
+			}
+			.Err(e) => return .Err(MapIoError(errPrefix, e))
+		}
+	}
+	.Ok(.())
+}
+
+fun FindPendingTxidIndex(txids: List[U16], done: List[Bool], txid: U16) -> I64 {
+	var idx: I64 = 0
+	for idx < txids.Len() {
+		if !done[idx] && txids[idx] == txid {
+			return idx
+		}
+		idx += 1
+	}
+	-1
+}
+
+fun ResolveBatchResponse(
+	client: DnsClient,
+	server: String,
+	query: DnsUdpBatchQuery,
+	resp: DnsMessage,
+) -> DnsBatchResult {
+	if !resp.tc {
+		return DnsBatchResult{ query: query; response: .Some(resp); error: .None }
+	}
+	match client.QueryTcp(server, query.name, query.qtype) {
+		.Ok(tcpResp) => DnsBatchResult{ query: query; response: .Some(tcpResp); error: .None }
+		.Err(tcpErr) => DnsBatchResult{ query: query; response: .None; error: .Some(tcpErr) }
+	}
+}
+
+fun ProcessBatchDatagrams(
+	client: DnsClient,
+	server: String,
+	addr: net.SocketAddr,
+	queries: Slice[DnsUdpBatchQuery],
+	txids: List[U16],
+	expectedQs: List[DnsQuestion],
+	done: List[Bool],
+	results: List[DnsBatchResult],
+	rxBufs: List[List[U8]],
+	rxMeta: List[net.UdpRecvMeta],
+	got: I64,
+) -> I64 {
+	var completed: I64 = 0
+	var j: I64 = 0
+	for j < got && j < rxMeta.Len() {
+		if !rxMeta[j].from.Eq(addr) {
+			j += 1
+			continue
+		}
+		let resp = match DecodeMessageWithLimits(rxBufs[j].AsSlice(), client.limits) {
+			.Ok(m) => m
+			.Err(_) => {
+				j += 1
+				continue
+			}
+		}
+		let idx = FindPendingTxidIndex(txids, done, resp.txid)
+		if idx >= 0 {
+			if let .Ok(_) = ValidateResponse(resp, txids[idx], expectedQs[idx]) {
+				results.Set(idx, ResolveBatchResponse(client, server, queries[idx], resp))
+				done.Set(idx, true)
+				completed += 1
+			}
+		}
+		j += 1
+	}
+	completed
+}
+
+fun RecvBatchOnce(
+	var sock: net.UdpSocket,
+	rxBufs: List[List[U8]],
+	recvMax: I64,
+	rxMeta: List[net.UdpRecvMeta],
+	errPrefix: String,
+) -> I64 ! DnsError {
+	var ri: I64 = 0
+	for ri < rxBufs.Len() {
+		rxBufs[ri].Clear()
+		ri += 1
+	}
+	rxMeta.Clear()
+	match sock.RecvFromBatch(rxBufs.AsSlice(), recvMax, rxMeta) {
+		.Ok(n) => .Ok(n)
+		.Err(e) => {
+			if IsTimeoutIoError(e) || e.kind == .WouldBlock {
+				return .Ok(0)
+			}
+			.Err(MapIoError(errPrefix, e))
+		}
+	}
+}
+
+fun RunUdpBatchQuery(
+	client: DnsClient,
+	server: String,
+	queries: Slice[DnsUdpBatchQuery],
+) -> List[DnsBatchResult] ! DnsError {
+	try client.limits.Validate()
+	let addr = try ParseServerAddr(server, 53u16)
+	let total = queries.Len()
+	let results = List[DnsBatchResult].WithCapacity(total)
+	if total == 0 {
+		return .Ok(results)
+	}
+	let edns = client.NormalizedEdnsSize()
+	let recvMax = if edns > DEFAULT_UDP_RECV_BUF {
+		edns
+	} else {
+		DEFAULT_UDP_RECV_BUF
+	}
+
+	let txids = List[U16].WithCapacity(total)
+	let encoded = List[List[U8]].WithCapacity(total)
+	let expectedQs = List[DnsQuestion].WithCapacity(total)
+	let done = List[Bool].WithCapacity(total)
+	var i: I64 = 0
+	for i < total {
+		let txid = try AllocateUniqueTxid(txids)
+		txids.Push(txid)
+		encoded.Push(try EncodeQueryWithEdns(txid, queries[i].name, queries[i].qtype, edns))
+		expectedQs.Push(DnsQuestion.New(queries[i].name, queries[i].qtype))
+		done.Push(false)
+		results.Push(DnsBatchResult{ query: queries[i]; response: .None; error: .None })
+		i += 1
+	}
+
+	var sock = try BindUdpClientSocket(addr)
+	defer {
+		sock.Close()
+	}
+	let timeoutMs = if client.options.timeoutMs > 0 {
+		client.options.timeoutMs
+	} else {
+		5000
+	}
+	sock.SetWriteTimeout(time.Duration.FromMillis(timeoutMs))
+
+	let batchSlots = ClampDnsBatchSize(total)
+	let rxBufs = List[List[U8]].WithCapacity(batchSlots)
+	var bi: I64 = 0
+	for bi < batchSlots {
+		rxBufs.Push(List[U8].WithCapacity(recvMax))
+		bi += 1
+	}
+	let rxMeta = List[net.UdpRecvMeta].WithCapacity(batchSlots)
+	let retries = if client.options.maxRetries < 0 {
+		0
+	} else {
+		client.options.maxRetries
+	}
+
+	var remaining = total
+	var attempt: I64 = 0
+	for attempt <= retries && remaining > 0 {
+		let dgrams = List[net.UdpDatagram].WithCapacity(remaining)
+		var qi: I64 = 0
+		for qi < total {
+			if !done[qi] {
+				dgrams.Push(net.UdpDatagram{ data: encoded[qi].AsSlice(); addr: addr })
+			}
+			qi += 1
+		}
+		try SendAllBatchDgrams(var sock, dgrams.AsSlice(), "udp sendToBatch failed")
+
+		let started = time.Instant.Now()
+		for remaining > 0 {
+			let elapsedMs = started.Elapsed().AsMillis()
+			if elapsedMs >= timeoutMs {
+				break
+			}
+			let remMs = timeoutMs - elapsedMs
+			sock.SetReadTimeout(time.Duration.FromMillis(if remMs > 1 { remMs } else { 1 }))
+			let got = try RecvBatchOnce(var sock, rxBufs, recvMax, rxMeta, "udp recvFromBatch failed")
+			if got <= 0 {
+				break
+			}
+			remaining -= ProcessBatchDatagrams(client, server, addr, queries, txids, expectedQs, done, results, rxBufs, rxMeta, got)
+		}
+		attempt += 1
+	}
+
+	var fi: I64 = 0
+	for fi < total {
+		if !done[fi] {
+			results.Set(fi, DnsBatchResult{
+				query: queries[fi]
+				response: .None
+				error: .Some(ErrTimeout("udp batch query timed out"))
+			})
+		}
+		fi += 1
+	}
+	.Ok(results)
+}
+
+/// High-throughput batch UDP DNS server backed by Lin 0.22.0 `RecvFromBatch`/`SendToBatch`.
+pub struct DnsUdpServer {
+	sock: net.UdpSocket
+	pub limits: DnsLimits
+	batchSize: I64
+	maxPacketBytes: I64
+	rxBufs: List[List[U8]]
+	rxMeta: List[net.UdpRecvMeta]
+	txBufs: List[List[U8]] = []
+	txDgrams: List[net.UdpDatagram] = []
+}
+
+def DnsUdpServer {
+	/// Binds a batch-capable DNS UDP server at `addr` (e.g. `"127.0.0.1:0"` or `"[::1]:5353"`).
+	pub fun Bind(addr: String, batchSize: I64, limits: DnsLimits) -> DnsUdpServer ! DnsError {
+		try limits.Validate()
+		let sa = match net.SocketAddr.Parse(addr.Trim()) {
+			.Some(a) => a
+			.None => try ParseServerAddr(addr, 53u16)
+		}
+		let sock = match net.UdpSocket.Bind(sa) {
+			.Ok(s) => s
+			.Err(e) => return .Err(ErrNetwork("dns udp server bind failed: " + e.ToString()))
+		}
+		let effBatch = ClampDnsBatchSize(batchSize)
+		let maxPkt = if limits.maxPacketBytes > DEFAULT_UDP_RECV_BUF {
+			limits.maxPacketBytes
+		} else {
+			DEFAULT_UDP_RECV_BUF
+		}
+		let rxBufs = List[List[U8]].WithCapacity(effBatch)
+		let txBufs = List[List[U8]].WithCapacity(effBatch)
+		var i: I64 = 0
+		for i < effBatch {
+			rxBufs.Push(List[U8].WithCapacity(maxPkt))
+			txBufs.Push(List[U8].WithCapacity(512))
+			i += 1
+		}
+		.Ok(DnsUdpServer{
+			sock: sock
+			limits: limits
+			batchSize: effBatch
+			maxPacketBytes: maxPkt
+			rxBufs: rxBufs
+			rxMeta: List[net.UdpRecvMeta].WithCapacity(effBatch)
+			txBufs: txBufs
+			txDgrams: List[net.UdpDatagram].WithCapacity(effBatch)
+		})
+	}
+
+	/// Returns the bound local UDP port (`0` if closed).
+	pub fun Port(self) -> U16 {
+		self.sock.Port()
+	}
+
+	/// Returns the bound local `net.SocketAddr`.
+	pub fun LocalAddr(self) -> net.SocketAddr ! DnsError {
+		match self.sock.LocalAddr() {
+			.Ok(a) => .Ok(a)
+			.Err(e) => .Err(ErrNetwork("dns udp server localAddr failed: " + e.ToString()))
+		}
+	}
+
+	/// Updates the receive timeout (`Duration.Zero()` disables timeout).
+	pub fun SetReadTimeout(var self, d: time.Duration) {
+		self.sock.SetReadTimeout(d)
+	}
+
+	/// Probes platform and kernel UDP acceleration capabilities (`batchSyscall`, `gso`, `gro`).
+	pub fun Capabilities(self) -> net.UdpCapabilities ! DnsError {
+		match self.sock.Capabilities() {
+			.Ok(c) => .Ok(c)
+			.Err(e) => .Err(ErrNetwork("dns udp capabilities failed: " + e.ToString()))
+		}
+	}
+
+	/// Receives up to `batchSize` DNS queries via `RecvFromBatch`, invokes `handler` on each
+	/// decoded message, and sends all replies in a single `SendToBatch` burst.
+	///
+	/// Returns `.Ok(0)` on read timeout or `WouldBlock`.
+	pub fun ServeBatch(var self, handler: (DnsMessage) -> ?DnsMessage) -> I64 ! DnsError {
+		var i: I64 = 0
+		for i < self.batchSize {
+			self.rxBufs[i].Clear()
+			i += 1
+		}
+		self.rxMeta.Clear()
+		let got = match self.sock.RecvFromBatch(self.rxBufs.AsSlice(), self.maxPacketBytes, self.rxMeta) {
+			.Ok(n) => n
+			.Err(e) => {
+				if IsTimeoutIoError(e) || e.kind == .WouldBlock {
+					return .Ok(0)
+				}
+				return .Err(MapIoError("dns udp server recvFromBatch failed", e))
+			}
+		}
+		if got <= 0 {
+			return .Ok(0)
+		}
+		self.txDgrams.Clear()
+		var outIdx: I64 = 0
+		var handled: I64 = 0
+		var j: I64 = 0
+		for j < got && j < self.rxMeta.Len() {
+			let req = match DecodeMessageWithLimits(self.rxBufs[j].AsSlice(), self.limits) {
+				.Ok(r) => r
+				.Err(_) => {
+					j += 1
+					continue
+				}
+			}
+			handled += 1
+			if let .Some(resp) = handler(req) {
+				if outIdx >= self.txBufs.Len() {
+					self.txBufs.Push(List[U8].WithCapacity(512))
+				}
+				let txBuf = self.txBufs[outIdx]
+				txBuf.Clear()
+				if let .Ok(_) = EncodeMessageCompressedInto(resp, self.limits, txBuf) {
+					self.txDgrams.Push(net.UdpDatagram{ data: txBuf.AsSlice(); addr: self.rxMeta[j].from })
+					outIdx += 1
+				}
+			}
+			j += 1
+		}
+		if self.txDgrams.Len() > 0 {
+			try SendAllBatchDgrams(var self.sock, self.txDgrams.AsSlice(), "dns udp server sendToBatch failed")
+		}
+		.Ok(handled)
+	}
+
+	/// Closes the underlying UDP socket.
+	pub fun Close(var self) {
+		self.sock.Close()
+	}
+}

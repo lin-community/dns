@@ -17,6 +17,7 @@ def DnsLimits {
 	}
 
 	/// Validates that all budget fields are strictly positive and within sane bounds.
+	@Inline
 	pub fun Validate(self) -> Unit ! DnsError {
 		if self.maxPacketBytes < 12 || self.maxPacketBytes > 65535 {
 			return .Err(ErrLimitExceeded("maxPacketBytes must be in 12..=65535"))
@@ -47,6 +48,8 @@ pub enum RecordType {
 
 def RecordType {
 	/// Returns the 16-bit wire code for this record type.
+	@Inline
+	@NoGC
 	pub fun Code(self) -> U16 {
 		match self {
 			.A => 1u16
@@ -63,6 +66,8 @@ def RecordType {
 	}
 
 	/// Maps a 16-bit wire code to a `RecordType`.
+	@Inline
+	@NoGC
 	pub fun FromCode(code: U16) -> RecordType {
 		match code {
 			1u16 => .A
@@ -80,6 +85,8 @@ def RecordType {
 }
 
 def RecordType: Eq {
+	@Inline
+	@NoGC
 	pub fun Eq(self, other: RecordType) -> Bool {
 		self.Code() == other.Code()
 	}
@@ -153,8 +160,11 @@ def DnsQuestion {
 	}
 
 	/// Returns `true` if both questions match in normalized domain name, type, and class.
+	@Inline
+	@NoGC
 	pub fun Matches(self, other: DnsQuestion) -> Bool {
-		self.qclass == other.qclass && self.qtype == other.qtype && DnsNameEqualFold(self.name, other.name)
+		self.qclass == other.qclass && self.qtype.Code() == other.qtype.Code() &&
+			DnsNameEqualFold(self.name, other.name)
 	}
 }
 
@@ -227,6 +237,19 @@ def DnsMessage {
 	}
 }
 
+@Inline
+@NoGC
+fun AsciiByteEqFold(ca: U8, cb: U8) -> Bool {
+	if ca == cb {
+		return true
+	}
+	if (ca ^ cb) != 0x20u8 {
+		return false
+	}
+	let low = ca | 0x20u8
+	low >= b'a' && low <= b'z'
+}
+
 /// Compares two DNS domain names for ASCII case-insensitive equality ignoring a single trailing dot,
 /// with zero heap allocations.
 @NoGC
@@ -246,18 +269,8 @@ fun DnsNameEqualFold(a: String, b: String) -> Bool {
 	}
 	var i: I64 = 0
 	for i < aEnd {
-		var ca = ab[i]
-		var cb = bb[i]
-		if ca != cb {
-			if ca >= b'A' && ca <= b'Z' {
-				ca = ca + 32u8
-			}
-			if cb >= b'A' && cb <= b'Z' {
-				cb = cb + 32u8
-			}
-			if ca != cb {
-				return false
-			}
+		if !AsciiByteEqFold(ab[i], bb[i]) {
+			return false
 		}
 		i += 1
 	}
@@ -345,9 +358,30 @@ pub fun FormatIpv4(octets: Array[U8, 4]) -> String {
 	String.FromBytes(buf.AsSlice()[0..pos])
 }
 
+@NoGC
+fun AppendIpv6Group(var buf: Array[U8, 40], pos: I64, v: I64) -> I64 {
+	const HEX: Slice[U8] = b"0123456789abcdef"
+	if v == 0 {
+		buf[pos] = b'0'
+		return pos + 1
+	}
+	var out = pos
+	var started = false
+	var shift = 12
+	for shift >= 0 {
+		let nib = (v >> shift) & 0xF
+		if nib != 0 || started {
+			buf[out] = HEX[nib]
+			out += 1
+			started = true
+		}
+		shift -= 4
+	}
+	out
+}
+
 /// Formats an IPv6 address per RFC 5952 (lowercase hex, longest `>=2` zero run compressed to `::`).
 pub fun FormatIpv6(bytes: Array[U8, 16]) -> String {
-	const HEX: Slice[U8] = b"0123456789abcdef"
 	var groups = Array[I64, 8].Zero()
 	var i: I64 = 0
 	for i < 8 {
@@ -360,20 +394,21 @@ pub fun FormatIpv6(bytes: Array[U8, 16]) -> String {
 	var curLen: I64 = 0
 	i = 0
 	for i < 8 {
-		if groups[i] == 0 {
-			if curStart < 0 {
-				curStart = i
-				curLen = 1
-			} else {
-				curLen += 1
-			}
-			if curLen > bestLen {
-				bestStart = curStart
-				bestLen = curLen
-			}
-		} else {
+		if groups[i] != 0 {
 			curStart = -1
 			curLen = 0
+			i += 1
+			continue
+		}
+		if curStart < 0 {
+			curStart = i
+			curLen = 1
+		} else {
+			curLen += 1
+		}
+		if curLen > bestLen {
+			bestStart = curStart
+			bestLen = curLen
 		}
 		i += 1
 	}
@@ -396,23 +431,7 @@ pub fun FormatIpv6(bytes: Array[U8, 16]) -> String {
 			buf[pos] = b':'
 			pos += 1
 		}
-		let v = groups[i]
-		if v == 0 {
-			buf[pos] = b'0'
-			pos += 1
-		} else {
-			var started = false
-			var shift = 12
-			for shift >= 0 {
-				let nib = (v >> shift) & 0xF
-				if nib != 0 || started {
-					buf[pos] = HEX[nib]
-					pos += 1
-					started = true
-				}
-				shift -= 4
-			}
-		}
+		pos = AppendIpv6Group(var buf, pos, groups[i])
 		i += 1
 	}
 	String.FromBytes(buf.AsSlice()[0..pos])

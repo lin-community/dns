@@ -1,0 +1,263 @@
+//! Pure Sans-IO RFC 1035 §4.1.4 domain-name wire decoders with strict backward-only pointer loop detection.
+
+struct DecodedName {
+	name: String
+	nextPos: I64
+	wireLen: I64
+	jumps: I64
+}
+
+/// Decodes an RFC 1035 domain name starting at `start` into reusable buffer `out` (appending ASCII
+/// dot-separated label bytes with zero heap allocations when `out` has capacity `>= 255`).
+///
+/// Enforces strict RFC 1035 §4.1.4 backward-only compression pointers, `maxPointerJumps`,
+/// label length `<= 63 B`, and total wire length `<= 255 B`. Returns the wire offset immediately
+/// following the encoded name (or its first compression pointer).
+pub fun DecodeNameInto(data: Slice[U8], start: I64, limits: DnsLimits, out: List[U8]) -> I64 ! DnsError {
+	let totalLen = data.Len()
+	if start < 0 || start >= totalLen {
+		return .Err(ErrTruncated("domain name offset out of range"))
+	}
+	let maxJumps = limits.maxPointerJumps
+	var cur = start
+	var nextPos = start
+	var jumped = false
+	var jumps: I64 = 0
+	var wireLen: I64 = 0
+	var outLen: I64 = 0
+	var maxAllowedTarget = start
+	var scratch = Array[U8, 256].Zero()
+
+	for {
+		if cur >= totalLen {
+			return .Err(ErrTruncated("truncated domain name"))
+		}
+		let b = data[cur]
+		if b == 0u8 {
+			wireLen += 1
+			if wireLen > MAX_DNS_NAME_WIRE_LEN {
+				return .Err(ErrLimitExceeded("decoded domain name exceeds 255 wire bytes"))
+			}
+			if !jumped {
+				nextPos = cur + 1
+			}
+			if outLen > 0 {
+				out.AppendSlice(scratch.AsSlice()[0..outLen])
+			}
+			return .Ok(nextPos)
+		}
+		let tag = b & 0xC0u8
+		if tag == 0u8 {
+			let labelLen = b as I64
+			let labelStart = cur + 1
+			if labelLen > totalLen - labelStart {
+				return .Err(ErrTruncated("truncated domain label"))
+			}
+			wireLen += 1 + labelLen
+			if wireLen + 1 > MAX_DNS_NAME_WIRE_LEN {
+				return .Err(ErrLimitExceeded("decoded domain name exceeds 255 wire bytes"))
+			}
+			if outLen > 0 {
+				scratch[outLen] = b'.'
+				outLen += 1
+			}
+			var k: I64 = 0
+			for k < labelLen {
+				scratch[outLen + k] = data[labelStart + k]
+				k += 1
+			}
+			outLen += labelLen
+			cur = labelStart + labelLen
+			continue
+		}
+		if tag == 0xC0u8 {
+			if totalLen - cur < 2 {
+				return .Err(ErrTruncated("truncated compression pointer"))
+			}
+			let target = (((b & 0x3Fu8) as I64) << 8) | (data[cur + 1] as I64)
+			if target < DNS_HEADER_LEN {
+				return .Err(ErrInvalidPacket("compression pointer targets DNS header"))
+			}
+			if target >= totalLen {
+				return .Err(ErrTruncated("compression pointer target out of range"))
+			}
+			if target == cur {
+				return .Err(ErrPointerLoop("self-referential compression pointer"))
+			}
+			if target >= maxAllowedTarget {
+				return .Err(ErrPointerLoop("forward or cyclic compression pointer violates RFC 1035 §4.1.4"))
+			}
+			jumps += 1
+			if jumps > maxJumps {
+				return .Err(ErrPointerLoop("compression pointer jump limit exceeded"))
+			}
+			maxAllowedTarget = target
+			if !jumped {
+				nextPos = cur + 2
+				jumped = true
+			}
+			cur = target
+			continue
+		}
+		return .Err(ErrInvalidPacket("invalid reserved DNS label type bits"))
+	}
+	.Err(ErrInvalidPacket("unreachable"))
+}
+
+/// Decodes an RFC 1035 domain name starting at `start` using a stack-allocated 256-byte scratch
+/// buffer (single `String` allocation), enforcing loop detection, `maxPointerJumps`, label `<= 63 B`,
+/// and total wire length `<= 255 B`.
+fun DecodeNameAt(data: Slice[U8], start: I64, maxJumps: I64) -> DecodedName ! DnsError {
+	let totalLen = data.Len()
+	if start < 0 || start >= totalLen {
+		return .Err(ErrTruncated("domain name offset out of range"))
+	}
+	var cur = start
+	var nextPos = start
+	var jumped = false
+	var jumps: I64 = 0
+	var wireLen: I64 = 0
+	var outLen: I64 = 0
+	var maxAllowedTarget = start
+	var scratch = Array[U8, 256].Zero()
+
+	for {
+		if cur >= totalLen {
+			return .Err(ErrTruncated("truncated domain name"))
+		}
+		let b = data[cur]
+		if b == 0u8 {
+			wireLen += 1
+			if wireLen > MAX_DNS_NAME_WIRE_LEN {
+				return .Err(ErrLimitExceeded("decoded domain name exceeds 255 wire bytes"))
+			}
+			if !jumped {
+				nextPos = cur + 1
+			}
+			let name = if outLen == 0 {
+				""
+			} else {
+				String.FromBytes(scratch.AsSlice()[0..outLen])
+			}
+			return .Ok(DecodedName{
+				name: name
+				nextPos: nextPos
+				wireLen: wireLen
+				jumps: jumps
+			})
+		}
+		let tag = b & 0xC0u8
+		if tag == 0u8 {
+			let labelLen = b as I64
+			let labelStart = cur + 1
+			if labelLen > totalLen - labelStart {
+				return .Err(ErrTruncated("truncated domain label"))
+			}
+			wireLen += 1 + labelLen
+			if wireLen + 1 > MAX_DNS_NAME_WIRE_LEN {
+				return .Err(ErrLimitExceeded("decoded domain name exceeds 255 wire bytes"))
+			}
+			if outLen > 0 {
+				scratch[outLen] = b'.'
+				outLen += 1
+			}
+			var k: I64 = 0
+			for k < labelLen {
+				scratch[outLen + k] = data[labelStart + k]
+				k += 1
+			}
+			outLen += labelLen
+			cur = labelStart + labelLen
+			continue
+		}
+		if tag == 0xC0u8 {
+			if totalLen - cur < 2 {
+				return .Err(ErrTruncated("truncated compression pointer"))
+			}
+			let target = (((b & 0x3Fu8) as I64) << 8) | (data[cur + 1] as I64)
+			if target < DNS_HEADER_LEN {
+				return .Err(ErrInvalidPacket("compression pointer targets DNS header"))
+			}
+			if target >= totalLen {
+				return .Err(ErrTruncated("compression pointer target out of range"))
+			}
+			if target == cur {
+				return .Err(ErrPointerLoop("self-referential compression pointer"))
+			}
+			if target >= maxAllowedTarget {
+				return .Err(ErrPointerLoop("forward or cyclic compression pointer violates RFC 1035 §4.1.4"))
+			}
+			jumps += 1
+			if jumps > maxJumps {
+				return .Err(ErrPointerLoop("compression pointer jump limit exceeded"))
+			}
+			maxAllowedTarget = target
+			if !jumped {
+				nextPos = cur + 2
+				jumped = true
+			}
+			cur = target
+			continue
+		}
+		return .Err(ErrInvalidPacket("invalid reserved DNS label type bits"))
+	}
+	.Err(ErrInvalidPacket("unreachable"))
+}
+
+/// Fast path for a single uncompressed label followed immediately by a compression pointer to
+/// the previously decoded name at `cacheOff`, using a compact 64B stack buffer when the joined
+/// name fits (`<= 64 B`). Falls back to `DecodeNameAt` whenever limits or shapes do not match.
+fun DecodeNameChained(
+	data: Slice[U8],
+	start: I64,
+	maxJumps: I64,
+	cacheOff: I64,
+	cacheName: String,
+	cacheWireLen: I64,
+	cacheJumps: I64,
+) -> DecodedName ! DnsError {
+	let totalLen = data.Len()
+	if cacheOff < DNS_HEADER_LEN || cacheOff >= start || start >= totalLen {
+		return DecodeNameAt(data, start, maxJumps)
+	}
+	let b = data[start]
+	if b == 0u8 || (b & 0xC0u8) != 0u8 {
+		return DecodeNameAt(data, start, maxJumps)
+	}
+	let lblLen = b as I64
+	let ptrPos = start + 1 + lblLen
+	if ptrPos + 2 > totalLen || (data[ptrPos] & 0xC0u8) != 0xC0u8 {
+		return DecodeNameAt(data, start, maxJumps)
+	}
+	let target = (((data[ptrPos] & 0x3Fu8) as I64) << 8) | (data[ptrPos + 1] as I64)
+	let cBytes = cacheName.Bytes()
+	let joinedLen = if cBytes.Len() > 0 {
+		lblLen + 1 + cBytes.Len()
+	} else {
+		lblLen
+	}
+	if target != cacheOff || 1 + cacheJumps > maxJumps ||
+			1 + lblLen + cacheWireLen > MAX_DNS_NAME_WIRE_LEN || joinedLen > 64 {
+		return DecodeNameAt(data, start, maxJumps)
+	}
+	var small = Array[U8, 64].Zero()
+	var k: I64 = 0
+	for k < lblLen {
+		small[k] = data[start + 1 + k]
+		k += 1
+	}
+	if cBytes.Len() > 0 {
+		small[lblLen] = b'.'
+		var ci: I64 = 0
+		for ci < cBytes.Len() {
+			small[lblLen + 1 + ci] = cBytes[ci]
+			ci += 1
+		}
+	}
+	.Ok(DecodedName{
+		name: String.FromBytes(small.AsSlice()[0..joinedLen])
+		nextPos: ptrPos + 2
+		wireLen: 1 + lblLen + cacheWireLen
+		jumps: 1 + cacheJumps
+	})
+}

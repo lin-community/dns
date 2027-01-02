@@ -50,7 +50,7 @@ jobs:
         run: lin fmt --check .
 
       - name: Static check
-        run: lin check --deny-warnings .
+        run: lin check --deny-warnings --include-tests .
 
       - name: Pure-Lin boundary check
         shell: bash
@@ -63,6 +63,9 @@ jobs:
 
       - name: Run tests
         run: lin test --no-cache -v .
+
+      - name: Run speed-optimized tests
+        run: lin test --no-cache --opt speed -v .
 
       - name: Race tests
         if: runner.os == 'Linux'

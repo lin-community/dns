@@ -1,0 +1,320 @@
+//! Pure Sans-IO RFC 1035 §4.1.4 outbound domain-name compression encoder.
+
+const MAX_COMPRESS_TABLE: I64 = 64
+
+/// Compact RFC 1035 §4.1.4 compression suffix table packing
+/// `(remLen8 << 40) | (firstLower8 << 32) | (secondLower8 << 24) | (lastLower8 << 16) | wireOff16`
+/// into a single `U64` per entry so non-matching suffixes reject in one integer compare.
+struct CompressTable {
+	count: I64
+	entries: Array[U64, 64]
+}
+
+@Inline
+@NoGC
+fun AsciiLowerByte(b: U8) -> U8 {
+	if b >= b'A' && b <= b'Z' {
+		return b + 32u8
+	}
+	b
+}
+
+@Inline
+@NoGC
+fun MakeSuffixKey(raw: Slice[U8], pos: I64, end: I64) -> U64 {
+	let remLen = end - pos
+	let c0 = AsciiLowerByte(raw[pos])
+	let c1 = if remLen > 1 {
+		AsciiLowerByte(raw[pos + 1])
+	} else {
+		0u8
+	}
+	let cLast = AsciiLowerByte(raw[end - 1])
+	((remLen as U64) << 40u64) | ((c0 as U64) << 32u64) | ((c1 as U64) << 24u64) | ((cLast as U64) << 16u64)
+}
+
+@Inline
+@NoGC
+fun ScanLabelEnd(raw: Slice[U8], pos: I64, end: I64) -> I64 {
+	var i = pos
+	for i < end {
+		let ch = raw[i]
+		if ch == b'.' {
+			return i
+		}
+		if ch < 0x20u8 || ch == 0x7Fu8 {
+			return -1
+		}
+		i += 1
+	}
+	end
+}
+
+/// Compares a normalized DNS suffix starting at `raw[rawPos..rawEnd]` against an already-encoded
+/// wire suffix at `out[wireBase + wireOff..]` (following backward compression pointers).
+@NoGC
+fun WireSuffixMatches(out: Slice[U8], wireBase: I64, wireOff: I64, raw: Slice[U8], rawPos: I64, rawEnd: I64) -> Bool {
+	var wp = wireBase + wireOff
+	var rp = rawPos
+	var jumps: I64 = 0
+	let outLen = out.Len()
+	for {
+		if wp >= outLen {
+			return false
+		}
+		let b = out[wp]
+		if (b & 0xC0u8) == 0xC0u8 {
+			if wp + 1 >= outLen || jumps >= 16 {
+				return false
+			}
+			let target = (((b & 0x3Fu8) as I64) << 8) | (out[wp + 1] as I64)
+			wp = wireBase + target
+			jumps += 1
+			continue
+		}
+		if b == 0u8 {
+			return rp == rawEnd
+		}
+		let lblLen = b as I64
+		if wp + 1 + lblLen > outLen || rawEnd - rp < lblLen {
+			return false
+		}
+		var k: I64 = 0
+		for k < lblLen {
+			if !AsciiByteEqFold(out[wp + 1 + k], raw[rp + k]) {
+				return false
+			}
+			k += 1
+		}
+		wp += 1 + lblLen
+		rp += lblLen
+		if rp < rawEnd {
+			if raw[rp] != b'.' {
+				return false
+			}
+			rp += 1
+			continue
+		}
+		return wp < outLen && out[wp] == 0u8
+	}
+	false
+}
+
+fun EncodeNameCompressed(name: String, out: List[U8], wireBase: I64, var tbl: CompressTable) -> Unit ! DnsError {
+	let raw = name.Bytes()
+	var end = raw.Len()
+	if end > 0 && raw[end - 1] == b'.' {
+		end -= 1
+	}
+	if end == 0 {
+		out.Push(0u8)
+		return .Ok(.())
+	}
+	if end + 2 > MAX_DNS_NAME_WIRE_LEN {
+		return .Err(ErrLimitExceeded("domain name exceeds 255 wire bytes"))
+	}
+	let outSlice = out.AsSlice()
+	let baseRelOff = out.Len() - wireBase
+	let prevCount = tbl.count
+
+	var nameBuf = Array[U8, 256].Zero()
+	var wpos: I64 = 0
+	var pos: I64 = 0
+	for pos < end {
+		let key = MakeSuffixKey(raw, pos, end)
+		var ti: I64 = 0
+		for ti < prevCount {
+			let entry = tbl.entries[ti]
+			if (entry & 0xFFFFFFFFFFFF0000u64) != key {
+				ti += 1
+				continue
+			}
+			let candOff = (entry & 0xFFFFu64) as I64
+			if WireSuffixMatches(outSlice, wireBase, candOff, raw, pos, end) {
+				nameBuf[wpos] = (0xC0 | ((candOff >> 8) & 0x3F)) as U8
+				nameBuf[wpos + 1] = (candOff & 0xFF) as U8
+				out.AppendSlice(nameBuf.AsSlice()[0..wpos + 2])
+				return .Ok(.())
+			}
+			ti += 1
+		}
+
+		let labelStart = pos
+		let labelEnd = ScanLabelEnd(raw, pos, end)
+		if labelEnd < 0 {
+			return .Err(ErrInvalidPacket("domain name contains control or null byte"))
+		}
+		let labelLen = labelEnd - labelStart
+		if labelLen == 0 {
+			return .Err(ErrInvalidPacket("domain name contains empty label"))
+		}
+		if labelLen > MAX_DNS_LABEL_LEN {
+			return .Err(ErrLimitExceeded("domain label exceeds 63 bytes"))
+		}
+		let relOff = baseRelOff + wpos
+		if relOff >= DNS_HEADER_LEN && relOff <= 0x3FFF && tbl.count < MAX_COMPRESS_TABLE {
+			tbl.entries[tbl.count] = key | (relOff as U64)
+			tbl.count += 1
+		}
+		nameBuf[wpos] = labelLen as U8
+		wpos += 1
+		var k: I64 = 0
+		for k < labelLen {
+			nameBuf[wpos + k] = raw[labelStart + k]
+			k += 1
+		}
+		wpos += labelLen
+		pos = labelEnd
+		if pos < end && raw[pos] == b'.' {
+			pos += 1
+			if pos == end {
+				return .Err(ErrInvalidPacket("domain name contains trailing empty label"))
+			}
+		}
+	}
+	nameBuf[wpos] = 0u8
+	out.AppendSlice(nameBuf.AsSlice()[0..wpos + 1])
+	.Ok(.())
+}
+
+fun EncodeRecordCompressed(rr: DnsRecord, out: List[U8], wireBase: I64, var tbl: CompressTable) -> Unit ! DnsError {
+	try EncodeNameCompressed(rr.name, out, wireBase, var tbl)
+	let rtypeCode = rr.rtype.Code()
+	match rr.data {
+		.OPT(opt) => {
+			if opt.options.Len() > 65535 {
+				return .Err(ErrLimitExceeded("OPT RDATA exceeds 65535 bytes"))
+			}
+			let ttl = ((opt.extRcode as U32) << 24u32) | ((opt.version as U32) << 16u32) | (opt.flags as U32)
+			WriteRrMeta(rtypeCode, opt.udpPayloadSize, ttl, opt.options.Len() as U16, out)
+			out.AppendSlice(opt.options.AsSlice())
+		}
+		.A(v4) => {
+			WriteRrMeta(rtypeCode, rr.rclass, rr.ttl, 4u16, out)
+			let octs = v4
+			out.AppendSlice(octs.AsSlice())
+		}
+		.AAAA(v6) => {
+			WriteRrMeta(rtypeCode, rr.rclass, rr.ttl, 16u16, out)
+			let octs = v6
+			out.AppendSlice(octs.AsSlice())
+		}
+		.CNAME(target) => {
+			WriteRrMeta(rtypeCode, rr.rclass, rr.ttl, 0u16, out)
+			let rdLenPos = out.Len() - 2
+			let start = out.Len()
+			try EncodeNameCompressed(target, out, wireBase, var tbl)
+			let rdLen = out.Len() - start
+			if rdLen > 65535 {
+				return .Err(ErrLimitExceeded("domain RDATA exceeds 65535 bytes"))
+			}
+			SetU16Be(out, rdLenPos, rdLen as U16)
+		}
+		.NS(target) => {
+			WriteRrMeta(rtypeCode, rr.rclass, rr.ttl, 0u16, out)
+			let rdLenPos = out.Len() - 2
+			let start = out.Len()
+			try EncodeNameCompressed(target, out, wireBase, var tbl)
+			let rdLen = out.Len() - start
+			if rdLen > 65535 {
+				return .Err(ErrLimitExceeded("domain RDATA exceeds 65535 bytes"))
+			}
+			SetU16Be(out, rdLenPos, rdLen as U16)
+		}
+		.PTR(target) => {
+			WriteRrMeta(rtypeCode, rr.rclass, rr.ttl, 0u16, out)
+			let rdLenPos = out.Len() - 2
+			let start = out.Len()
+			try EncodeNameCompressed(target, out, wireBase, var tbl)
+			let rdLen = out.Len() - start
+			if rdLen > 65535 {
+				return .Err(ErrLimitExceeded("domain RDATA exceeds 65535 bytes"))
+			}
+			SetU16Be(out, rdLenPos, rdLen as U16)
+		}
+		.MX(mx) => {
+			WriteRrMeta(rtypeCode, rr.rclass, rr.ttl, 0u16, out)
+			let rdLenPos = out.Len() - 2
+			let start = out.Len()
+			PushU16Be(out, mx.preference)
+			try EncodeNameCompressed(mx.exchange, out, wireBase, var tbl)
+			let rdLen = out.Len() - start
+			if rdLen > 65535 {
+				return .Err(ErrLimitExceeded("MX RDATA exceeds 65535 bytes"))
+			}
+			SetU16Be(out, rdLenPos, rdLen as U16)
+		}
+		.TXT(parts) => {
+			WriteRrMeta(rtypeCode, rr.rclass, rr.ttl, 0u16, out)
+			let rdLenPos = out.Len() - 2
+			let start = out.Len()
+			try EncodeTxtParts(parts, out)
+			let rdLen = out.Len() - start
+			if rdLen > 65535 {
+				return .Err(ErrLimitExceeded("TXT RDATA exceeds 65535 bytes"))
+			}
+			SetU16Be(out, rdLenPos, rdLen as U16)
+		}
+		.SRV(srv) => {
+			WriteRrMeta(rtypeCode, rr.rclass, rr.ttl, 0u16, out)
+			let rdLenPos = out.Len() - 2
+			let start = out.Len()
+			PushU16Be(out, srv.priority)
+			PushU16Be(out, srv.weight)
+			PushU16Be(out, srv.port)
+			// RFC 2782: SRV target MUST NOT be compressed; keep uncompressed.
+			try EncodeName(srv.target, out)
+			let rdLen = out.Len() - start
+			if rdLen > 65535 {
+				return .Err(ErrLimitExceeded("SRV RDATA exceeds 65535 bytes"))
+			}
+			SetU16Be(out, rdLenPos, rdLen as U16)
+		}
+		.Raw(raw) => {
+			if raw.Len() > 65535 {
+				return .Err(ErrLimitExceeded("raw RDATA exceeds 65535 bytes"))
+			}
+			WriteRrMeta(rtypeCode, rr.rclass, rr.ttl, raw.Len() as U16, out)
+			out.AppendSlice(raw.AsSlice())
+		}
+	}
+	.Ok(.())
+}
+
+/// Appends a full `DnsMessage` into reusable `out` using RFC 1035 §4.1.4 backward domain-name
+/// compression (strictly backward pointers `12..16383`, keeping SRV targets uncompressed per RFC 2782).
+/// Zero heap allocations when `out` has sufficient capacity.
+pub fun EncodeMessageCompressedInto(msg: DnsMessage, limits: DnsLimits, out: List[U8]) -> Unit ! DnsError {
+	let total = try ValidateEncodeMessageLimits(msg, limits)
+	let wireBase = out.Len()
+	let estNeed = DNS_HEADER_LEN + total * 24
+	if out.Cap() - wireBase < estNeed {
+		out.Reserve(estNeed)
+	}
+	WriteDnsHeader(msg, out)
+
+	var tbl = CompressTable{ count: 0; entries: Array[U64, 64].Zero() }
+	for q in msg.questions {
+		try EncodeNameCompressed(q.name, out, wireBase, var tbl)
+		var qtail = Array[U8, 4].Zero()
+		let qt = q.qtype.Code()
+		qtail[0] = ((qt >> 8u16) & 0xFFu16) as U8
+		qtail[1] = (qt & 0xFFu16) as U8
+		qtail[2] = ((q.qclass >> 8u16) & 0xFFu16) as U8
+		qtail[3] = (q.qclass & 0xFFu16) as U8
+		out.AppendSlice(qtail.AsSlice())
+	}
+	for rr in msg.answers {
+		try EncodeRecordCompressed(rr, out, wireBase, var tbl)
+	}
+	for rr in msg.authorities {
+		try EncodeRecordCompressed(rr, out, wireBase, var tbl)
+	}
+	for rr in msg.additionals {
+		try EncodeRecordCompressed(rr, out, wireBase, var tbl)
+	}
+	if out.Len() - wireBase > limits.maxPacketBytes {
+		return .Err(ErrLimitExceeded("encoded DNS packet exceeds maxPacketBytes"))
+	}
+	.Ok(.())
+}

@@ -1,4 +1,4 @@
-# Lin Programming Language — LLM Reference (lin 0.21.0)
+# Lin Programming Language — LLM Reference (lin 0.22.0)
 
 > Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
 
@@ -13,12 +13,17 @@
 - **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
 - **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
 
-## Module `src` [Requires: `HAS_NET`]
+## Module `dns` [Requires: `HAS_NET`]
 Target-gated (`BuildTarget.HAS_NET`) DNS client supporting UDP (EDNS0 + TC=1 TCP fallback),
 - `pub const DEFAULT_UDP_RECV_BUF: I64` — Default UDP receive buffer size (4096 bytes) for EDNS0 responses.
+- `pub const DEFAULT_UDP_BATCH_SIZE: I64` — Default UDP batch size for burst DNS query/server I/O (`SendToBatch`/`RecvFromBatch`).
+- `pub struct DnsUdpBatchQuery { pub name: String pub qtype: RecordType }` — Single query specification for `DnsClient.QueryUdpBatch`.
+- `pub fun DnsUdpBatchQuery.New(name: String, qtype: RecordType) -> DnsUdpBatchQuery` — Creates a `DnsUdpBatchQuery` for `(name, qtype)`.
+- `pub struct DnsBatchResult { pub query: DnsUdpBatchQuery pub response: Option[DnsMessage] pub error: Option[DnsError] }` — Per-query outcome returned by `DnsClient.QueryUdpBatch`.
+- `pub fun DnsBatchResult.IsOk(self) -> Bool` — Returns `true` when this query succeeded with a validated `DnsMessage`.
 - `pub struct DnsClientOptions { pub timeoutMs: I64 pub maxRetries: I64 pub ednsUdpSize: I64 }` — Configuration options for `DnsClient`.
 - `pub fun DnsClientOptions.Default() -> DnsClientOptions` — Returns default client options (`timeoutMs=5000`, `maxRetries=1`, `ednsUdpSize=4096`).
-- `pub struct DnsClient { pub options: DnsClientOptions pub limits: DnsLimits pub tlsConfig: tls.TlsClientConfig }` — Configuration options for `DnsClient`.
+- `pub struct DnsClient { pub options: DnsClientOptions pub limits: DnsLimits pub tlsConfig: tls.TlsClientConfig }` — DNS client implementing UDP (+ automatic `TC=1` TCP fallback), TCP, DoT, and DoH transports.
 - `pub fun DnsClient.New() -> DnsClient` — Creates a `DnsClient` with default options and strict TLS certificate/hostname verification.
 - `pub fun DnsClient.NewWithOptions(opts: DnsClientOptions) -> DnsClient` — Creates a `DnsClient` with custom `DnsClientOptions` and strict default TLS verification.
 - `pub fun DnsClient.NewWithTls(opts: DnsClientOptions, tlsCfg: tls.TlsClientConfig) -> DnsClient` — Creates a `DnsClient` with custom `DnsClientOptions` and `tls.TlsClientConfig`.
@@ -26,25 +31,40 @@ Target-gated (`BuildTarget.HAS_NET`) DNS client supporting UDP (EDNS0 + TC=1 TCP
 - `pub fun DnsClient.WithLimits(self, limits: DnsLimits) -> DnsClient` — Returns a copy of this client configured with the provided `DnsLimits`.
 - `pub fun DnsClient.QueryUdp(self, server: String, name: String, qtype: RecordType) -> Result[DnsMessage,DnsError]` — Sends a DNS query over UDP (4096 B default receive buffer, optional EDNS0 OPT RR).
 - `pub fun DnsClient.QueryUdpWithTxid(self, server: String, txid: U16, name: String, qtype: RecordType) -> Result[DnsMessage,DnsError]` — Sends a DNS query over UDP using an explicit transaction ID (useful for deterministic testing).
+- `pub fun DnsClient.QueryUdpBatch(self, server: String, queries: Slice[DnsUdpBatchQuery]) -> Result[List[DnsBatchResult],DnsError]` — Sends a burst of DNS queries over a single UDP socket via `SendToBatch` and collects
 - `pub fun DnsClient.QueryTcp(self, server: String, name: String, qtype: RecordType) -> Result[DnsMessage,DnsError]` — Sends a DNS query over TCP using RFC 1035 §4.2.2 2-byte length framing.
 - `pub fun DnsClient.QueryTcpWithTxid(self, server: String, txid: U16, name: String, qtype: RecordType) -> Result[DnsMessage,DnsError]` — Sends a DNS query over TCP using an explicit transaction ID.
 - `pub fun DnsClient.QueryDot(self, server: String, name: String, qtype: RecordType) -> Result[DnsMessage,DnsError]` — Sends a DNS query over DNS-over-TLS (RFC 7858, default port 853) with strict certificate/hostname verification by default.
 - `pub fun DnsClient.QueryDotWithTxid(self, server: String, txid: U16, name: String, qtype: RecordType) -> Result[DnsMessage,DnsError]` — Sends a DNS query over DoT using an explicit transaction ID.
 - `pub fun DnsClient.QueryDoh(self, url: String, name: String, qtype: RecordType) -> Result[DnsMessage,DnsError]` — Sends a DNS query over DNS-over-HTTPS (RFC 8484 POST `application/dns-message`) with strict TLS verification by default.
 - `pub fun DnsClient.QueryDohWithTxid(self, url: String, txid: U16, name: String, qtype: RecordType) -> Result[DnsMessage,DnsError]` — Sends a DNS query over DoH using an explicit transaction ID.
+- `pub struct DnsUdpServer { pub limits: DnsLimits /* private fields */ }` — High-throughput batch UDP DNS server backed by Lin 0.22.0 `RecvFromBatch`/`SendToBatch`.
+- `pub fun DnsUdpServer.Bind(addr: String, batchSize: I64, limits: DnsLimits) -> Result[DnsUdpServer,DnsError]` — Binds a batch-capable DNS UDP server at `addr` (e.g. `"127.0.0.1:0"` or `"[::1]:5353"`).
+- `pub fun DnsUdpServer.Port(self) -> U16` — Returns the bound local UDP port (`0` if closed).
+- `pub fun DnsUdpServer.LocalAddr(self) -> Result[net.SocketAddr,DnsError]` — Returns the bound local `net.SocketAddr`.
+- `pub fun DnsUdpServer.SetReadTimeout(var self, d: time.Duration)` — Updates the receive timeout (`Duration.Zero()` disables timeout).
+- `pub fun DnsUdpServer.Capabilities(self) -> Result[net.UdpCapabilities,DnsError]` — Probes platform and kernel UDP acceleration capabilities (`batchSyscall`, `gso`, `gro`).
+- `pub fun DnsUdpServer.ServeBatch(var self, handler: Func(DnsMessage)->Option[DnsMessage]) -> Result[I64,DnsError]` — Receives up to `batchSize` DNS queries via `RecvFromBatch`, invokes `handler` on each
+- `pub fun DnsUdpServer.Close(var self)` — Closes the underlying UDP socket.
 - `pub const MAX_DNS_LABEL_LEN: I64` — Maximum byte length of a single DNS label (RFC 1035 §2.3.4).
 - `pub const MAX_DNS_NAME_WIRE_LEN: I64` — Maximum wire length of a DNS domain name including length octets and root terminator (RFC 1035 §2.3.4).
 - `pub const DNS_HEADER_LEN: I64` — DNS header size in bytes (RFC 1035 §4.1.1).
-- `pub fun EncodeName(name: String, out: List[U8]) -> Result[Unit,DnsError]` — Encodes a domain name in uncompressed RFC 1035 label format, enforcing label `<= 63 B` and wire name `<= 255 B`.
-- `pub fun EncodeQuery(txid: U16, name: String, qtype: RecordType) -> Result[List[U8],DnsError]` — Encodes a standard RFC 1035 recursion-desired query (`RD=1`, `QDCOUNT=1`, `QCLASS=IN`).
-- `pub fun EncodeQueryWithEdns(txid: U16, name: String, qtype: RecordType, ednsUdpSize: I64) -> Result[List[U8],DnsError]` — Encodes an RFC 1035 query, optionally appending an RFC 6891 EDNS0 `OPT` record when `ednsUdpSize > 512`.
+- `pub fun EncodeMessageInto(msg: DnsMessage, limits: DnsLimits, out: List[U8]) -> Result[Unit,DnsError]` — Appends a full `DnsMessage` (queries or responses) in uncompressed wire format into reusable `out`.
 - `pub fun EncodeMessage(msg: DnsMessage) -> Result[List[U8],DnsError]` — Encodes a full `DnsMessage` (queries or responses) in uncompressed wire format.
 - `pub fun EncodeMessageWithLimits(msg: DnsMessage, limits: DnsLimits) -> Result[List[U8],DnsError]` — Encodes a full `DnsMessage` enforcing `limits`.
 - `pub fun FrameTcpMessage(msg: Slice[U8]) -> Result[List[U8],DnsError]` — Prepends the RFC 1035 §4.2.2 2-byte big-endian TCP/DoT length prefix to a DNS wire message.
 - `pub fun DecodeTcpLength(header: Slice[U8]) -> Result[I64,DnsError]` — Reads the RFC 1035 §4.2.2 2-byte big-endian TCP/DoT length prefix.
+- `pub fun EncodeMessageCompressedInto(msg: DnsMessage, limits: DnsLimits, out: List[U8]) -> Result[Unit,DnsError]` — Appends a full `DnsMessage` into reusable `out` using RFC 1035 §4.1.4 backward domain-name
+- `pub struct DnsHeader { pub txid: U16 pub flags: U16 pub qdCount: U16 pub anCount: U16 pub nsCount: U16 pub arCount: U16 }` — Parsed 12-byte RFC 1035 DNS header (zero heap allocations).
+- `pub fun DecodeHeader(data: Slice[U8]) -> Result[DnsHeader,DnsError]` — Decodes the 12-byte RFC 1035 DNS header from `data` with zero heap allocations.
 - `pub fun DecodeMessage(data: Slice[U8]) -> Result[DnsMessage,DnsError]` — Decodes an RFC 1035 DNS message using default `DnsLimits`.
 - `pub fun DecodeMessageWithLimits(data: Slice[U8], limits: DnsLimits) -> Result[DnsMessage,DnsError]` — Decodes an RFC 1035 DNS message enforcing pre-allocation budgets and pointer loop detection.
 - `pub fun ValidateResponse(resp: DnsMessage, expectedTxid: U16, expectedQuestion: DnsQuestion) -> Result[Unit,DnsError]` — Validates anti-spoofing invariants on a DNS response message:
+- `pub fun DecodeNameInto(data: Slice[U8], start: I64, limits: DnsLimits, out: List[U8]) -> Result[I64,DnsError]` — Decodes an RFC 1035 domain name starting at `start` into reusable buffer `out` (appending ASCII
+- `pub fun EncodeName(name: String, out: List[U8]) -> Result[Unit,DnsError]` — Encodes a domain name in uncompressed RFC 1035 label format, enforcing label `<= 63 B` and wire name `<= 255 B`.
+- `pub fun EncodeQueryInto(txid: U16, name: String, qtype: RecordType, ednsUdpSize: I64, out: List[U8]) -> Result[Unit,DnsError]` — Appends an RFC 1035 query (with optional RFC 6891 EDNS0 `OPT` record when `ednsUdpSize > 512`)
+- `pub fun EncodeQuery(txid: U16, name: String, qtype: RecordType) -> Result[List[U8],DnsError]` — Encodes a standard RFC 1035 recursion-desired query (`RD=1`, `QDCOUNT=1`, `QCLASS=IN`).
+- `pub fun EncodeQueryWithEdns(txid: U16, name: String, qtype: RecordType, ednsUdpSize: I64) -> Result[List[U8],DnsError]` — Encodes an RFC 1035 query, optionally appending an RFC 6891 EDNS0 `OPT` record when `ednsUdpSize > 512`.
 - `pub enum DnsErrorKind { InvalidPacket PointerLoop TxidMismatch Truncated LimitExceeded Timeout Network Tls }` — Category of a DNS encoding, decoding, validation, or transport failure.
 - `pub fun DnsErrorKind.Eq(self, other: DnsErrorKind) -> Bool`
 - `pub fun DnsErrorKind.ToString(self) -> String`
